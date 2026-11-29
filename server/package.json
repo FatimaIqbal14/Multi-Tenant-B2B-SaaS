@@ -10,7 +10,9 @@
     "seed": "node src/db/seed.js",
     "seed:reset": "node src/db/seed.js --reset",
     "setup": "npm run migrate && npm run seed",
-    "test:isolation": "node scripts/verify-isolation.js"
+    "test:isolation": "node scripts/verify-isolation.js",
+    "test:api": "node scripts/verify-bookings-api.js",
+    "test": "npm run test:isolation && npm run test:api"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

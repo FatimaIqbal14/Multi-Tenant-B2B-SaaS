@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import helmet from 'helmet';
 import cors from 'cors';
@@ -5,12 +6,28 @@ import cookieParser from 'cookie-parser';
 import { env } from './config/env.js';
 import authRoutes from './routes/auth.js';
 import tenantRoutes from './routes/tenants.js';
+import bookingRoutes from './routes/bookings.js';
 import { notFound, errorHandler } from './middleware/errorHandler.js';
 import { pool } from './db/pool.js';
 
 export const app = express();
+
+// Request id: returned in X-Request-Id and in every error body, so a support ticket can be traced in the logs.
+app.use((req, res, next) => {
+  req.id = crypto.randomUUID();
+  res.setHeader('X-Request-Id', req.id);
+  const start = Date.now();
+  res.on('finish', () => console.log(`${req.method} ${req.originalUrl} ${res.statusCode} ${Date.now() - start}ms [${req.id.slice(0, 8)}]`));
+  next();
+});
+
 app.use(helmet());
-app.use(cors({ origin: env.CLIENT_ORIGIN, credentials: true }));
+app.use(cors({
+  origin: env.CLIENT_ORIGIN,
+  credentials: true,
+  allowedHeaders: ['Content-Type', 'Idempotency-Key'],
+  exposedHeaders: ['Idempotent-Replayed', 'X-Request-Id'],
+}));
 app.use(express.json({ limit: '100kb' }));
 app.use(cookieParser());
 
@@ -24,5 +41,6 @@ app.get('/api/health', async (_req, res) => {
 });
 app.use('/api/auth', authRoutes);
 app.use('/api/tenants', tenantRoutes);
+app.use('/api/bookings', bookingRoutes);
 app.use(notFound);
 app.use(errorHandler);

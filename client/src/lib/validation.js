@@ -40,3 +40,22 @@ export const resetSchema = z.object({
 }).refine(matches, mismatch);
 
 export const slugify = (s) => s.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 30);
+
+// ------------------------------------------------------------------ bookings
+export const STATUSES = ['confirmed', 'pending', 'cancelled'];
+
+export const bookingFormSchema = z.object({
+  title: z.string().trim().min(2, 'Enter a title').max(120, 'Use 120 characters or fewer'),
+  clientName: z.string().trim().min(2, 'Enter the client’s name').max(120, 'Use 120 characters or fewer'),
+  clientEmail: z.string().trim().max(254)
+    .refine((v) => v === '' || z.string().email().safeParse(v).success, 'Enter a valid email address'),
+  date: z.string().min(1, 'Choose a date'),
+  startTime: z.string().min(1, 'Choose a start time'),
+  endTime: z.string().min(1, 'Choose an end time'),
+  status: z.enum(STATUSES),
+  notes: z.string().max(2000, 'Use 2,000 characters or fewer'),
+}).superRefine((d, ctx) => {
+  if (d.startTime && d.endTime && d.endTime <= d.startTime) {
+    ctx.addIssue({ code: 'custom', path: ['endTime'], message: 'End time must be after the start time' });
+  }
+});

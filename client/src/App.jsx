@@ -5,7 +5,9 @@ import Register from './pages/Register.jsx';
 import Onboarding from './pages/Onboarding.jsx';
 import ForgotPassword from './pages/ForgotPassword.jsx';
 import ResetPassword from './pages/ResetPassword.jsx';
-import AppHome from './pages/AppHome.jsx';
+import AppLayout from './components/AppLayout.jsx';
+import CalendarPage from './pages/CalendarPage.jsx';
+import BookingsListPage from './pages/BookingsListPage.jsx';
 
 function Protected({ children }) {
   const { session, loading } = useAuth();
@@ -28,7 +30,13 @@ export default function App() {
       <Route path="/onboarding" element={<GuestOnly><Onboarding /></GuestOnly>} />
       <Route path="/forgot-password" element={<ForgotPassword />} />
       <Route path="/reset-password" element={<ResetPassword />} />
-      <Route path="/app" element={<Protected><AppHome /></Protected>} />
+
+      <Route path="/app" element={<Protected><AppLayout /></Protected>}>
+        <Route index element={<Navigate to="calendar" replace />} />
+        <Route path="calendar" element={<CalendarPage />} />
+        <Route path="bookings" element={<BookingsListPage />} />
+      </Route>
+
       <Route path="*" element={<Navigate to="/login" replace />} />
     </Routes>
   );

@@ -12,7 +12,10 @@ import {
 } from '../lib/schemas.js';
 
 const router = asyncRouter();
-const limiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 60, standardHeaders: true, legacyHeaders: false });
+const limiter = rateLimit({
+  windowMs: 15 * 60 * 1000, limit: 60, standardHeaders: true, legacyHeaders: false,
+  handler: (_req, _res, next) => next(new HttpError(429, 'Too many attempts. Please wait a few minutes and try again.')),
+});
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const DUMMY_HASH = bcrypt.hashSync('not-a-real-password', 10); // equalises timing when user is unknown
 
@@ -92,7 +95,7 @@ router.post('/login', limiter, validate(loginSchema), async (req, res) => {
   const ok = await bcrypt.compare(password, user?.password_hash ?? DUMMY_HASH);
   if (!tenant || !user || !ok || !user.is_active) {
     // One message for every failure, so attackers can't tell which part was wrong.
-    throw new HttpError(401, 'Email, password or organization is incorrect.');
+    throw new HttpError(401, 'Email, password or organization is incorrect.', undefined, 'INVALID_CREDENTIALS');
   }
 
   await withTenant(tenant.id, (db) => db.query('UPDATE users SET last_login_at = now() WHERE id = $1', [user.id]));
@@ -150,7 +153,7 @@ router.post('/reset-password', limiter, validate(resetSchema), async (req, res) 
       `UPDATE password_reset_tokens SET used_at = now()
         WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now()
         RETURNING user_id`, [sha256(token)]);
-    if (!t.rowCount) throw new HttpError(400, 'This reset link is invalid or has expired.');
+    if (!t.rowCount) throw new HttpError(400, 'This reset link is invalid or has expired.', undefined, 'INVALID_TOKEN');
     await db.query('UPDATE users SET password_hash = $1 WHERE id = $2', [hash, t.rows[0].user_id]);
   });
 
