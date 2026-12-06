@@ -1,6 +1,17 @@
 import { HttpError } from '../lib/httpError.js';
 import { env } from '../config/env.js';
 
+function fromStripeError(err) {
+  switch (err.type) {
+    case 'StripeCardError': return { status: 402, code: 'CARD_ERROR', message: err.message };
+    case 'StripeRateLimitError': return { status: 429, code: 'RATE_LIMITED', message: 'Too many requests to the payment provider. Try again shortly.' };
+    case 'StripeAuthenticationError': return { status: 503, code: 'BILLING_NOT_CONFIGURED', message: 'Stripe rejected the API key. Check STRIPE_SECRET_KEY in .env.' };
+    case 'StripeConnectionError':
+    case 'StripeAPIError': return { status: 502, code: 'UPSTREAM_ERROR', message: 'Our payment provider is having trouble. Please try again.' };
+    default: return { status: 400, code: 'BILLING_REQUEST_REJECTED', message: err.message };   // e.g. invalid request
+  }
+}
+
 export function notFound(_req, _res, next) { next(new HttpError(404, 'Route not found.')); }
 
 // eslint-disable-next-line no-unused-vars
@@ -12,6 +23,9 @@ export function errorHandler(err, req, res, _next) {
 
   if (err instanceof HttpError) {
     ({ status, code, message, fields } = err);
+  } else if (typeof err.type === 'string' && err.type.startsWith('Stripe')) {
+    ({ status, code, message } = fromStripeError(err));
+    console.error(`[${req.id}] Stripe ${err.type}: ${err.message}`);
   } else if (err.type === 'entity.parse.failed') {
     [status, code, message] = [400, 'BAD_REQUEST', 'The request body is not valid JSON.'];
   } else if (err.type === 'entity.too.large') {

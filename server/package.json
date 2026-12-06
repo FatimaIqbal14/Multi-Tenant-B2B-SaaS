@@ -12,7 +12,9 @@
     "setup": "npm run migrate && npm run seed",
     "test:isolation": "node scripts/verify-isolation.js",
     "test:api": "node scripts/verify-bookings-api.js",
-    "test": "npm run test:isolation && npm run test:api"
+    "test": "npm run test:isolation && npm run test:api && npm run test:billing",
+    "stripe:setup": "node scripts/stripe-setup.js",
+    "test:billing": "node scripts/verify-billing.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
@@ -24,6 +26,7 @@
     "helmet": "^7.1.0",
     "jsonwebtoken": "^9.0.2",
     "pg": "^8.12.0",
+    "stripe": "17.7.0",
     "zod": "^3.23.8"
   }
 }

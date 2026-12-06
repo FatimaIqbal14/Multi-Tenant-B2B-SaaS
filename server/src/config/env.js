@@ -8,6 +8,9 @@ import { z } from 'zod';
 const here = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(here, '../../../.env') });
 
+// Blank values in .env ("STRIPE_SECRET_KEY=") count as "not set".
+const optional = (schema) => z.preprocess((v) => (v === '' ? undefined : v), schema.optional());
+
 const schema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(4000),
@@ -19,6 +22,11 @@ const schema = z.object({
   APP_DB_PASSWORD: z.string().min(8, 'APP_DB_PASSWORD must be at least 8 characters'),
   JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 characters'),
   JWT_EXPIRES_IN: z.string().default('7d'),
+
+  // Stripe (Week 3). Optional so the rest of the app still runs without billing configured.
+  STRIPE_SECRET_KEY: optional(z.string().regex(/^(sk|rk|rkcs)_(test|live)_\w+$/, 'must look like sk_test_... or rkcs_test_...')),
+  STRIPE_WEBHOOK_SECRET: optional(z.string().regex(/^whsec_\w+$/, 'must look like whsec_... (printed by `stripe listen`)')),
+  STRIPE_PORTAL_CONFIGURATION_ID: optional(z.string().regex(/^bpc_\w+$/, 'must look like bpc_... (printed by `npm run stripe:setup`)')),
 });
 
 const parsed = schema.safeParse(process.env);

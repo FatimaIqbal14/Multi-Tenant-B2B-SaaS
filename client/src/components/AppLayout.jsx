@@ -1,28 +1,42 @@
-import { useCallback, useMemo, useState } from 'react';
-import { NavLink, Outlet, useNavigate, useSearchParams } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link, NavLink, Outlet, useNavigate, useSearchParams } from 'react-router-dom';
 import { Brand } from './AuthLayout.jsx';
 import BookingFormModal from './BookingFormModal.jsx';
 import BookingDetailModal from './BookingDetailModal.jsx';
 import { BookingsContext } from '../lib/BookingsContext.jsx';
 import { useAuth } from '../lib/AuthContext.jsx';
+import { planLabel, shortDate } from './BillingBits.jsx';
 
 const NAV = [
   { to: '/app/calendar', label: 'Calendar', icon: 'M7 2v3M17 2v3M3 9h18M5 4h14a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z' },
   { to: '/app/bookings', label: 'Bookings', icon: 'M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01' },
 ];
 
+const BILLING_NAV = { to: '/app/billing', label: 'Billing', icon: 'M2 7a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2zM2 10h20' };
+
 const Icon = ({ d }) => (
   <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d} /></svg>
 );
 
 export default function AppLayout() {
-  const { session, signOut } = useAuth();
+  const { session, signOut, refresh: refreshSession } = useAuth();
   const nav = useNavigate();
   const [params, setParams] = useSearchParams();
   const [version, setVersion] = useState(0);
   const [form, setForm] = useState(null);           // null | { booking?, defaults? }
   const detailId = params.get('booking');
   const { user, tenant } = session;
+  const canSeeBilling = user.role === 'owner' || user.role === 'admin';
+  const navItems = canSeeBilling ? [...NAV, BILLING_NAV] : NAV;
+
+  // Keep plan/subscription status current (a webhook may have changed it): on mount, every 30 s, and on focus.
+  useEffect(() => {
+    refreshSession();
+    const tick = () => { if (document.visibilityState === 'visible') refreshSession(); };
+    const id = setInterval(tick, 30000);
+    document.addEventListener('visibilitychange', tick);
+    return () => { clearInterval(id); document.removeEventListener('visibilitychange', tick); };
+  }, [refreshSession]);
 
   const refresh = useCallback(() => setVersion((v) => v + 1), []);
   const openDetail = useCallback((id) => setParams((p) => { p.set('booking', id); return p; }), [setParams]);
@@ -47,10 +61,17 @@ export default function AppLayout() {
           <div className="mt-8 rounded-lg bg-white/10 px-3 py-2.5">
             <p className="truncate text-sm font-semibold">{tenant.name}</p>
             <p className="truncate text-xs text-white/60">{tenant.slug}.slotwise.app</p>
+            <p className="mt-2">
+              {canSeeBilling ? (
+                <Link to="/app/billing" className="inline-block rounded-full bg-white/15 px-2.5 py-0.5 text-xs font-semibold hover:bg-white/25">{planLabel(tenant.plan)} plan</Link>
+              ) : (
+                <span className="inline-block rounded-full bg-white/15 px-2.5 py-0.5 text-xs font-semibold">{planLabel(tenant.plan)} plan</span>
+              )}
+            </p>
           </div>
           <button onClick={() => ctx.openCreate()} className="mt-5 rounded-lg bg-signal px-4 py-2.5 text-[15px] font-semibold text-harbor hover:brightness-95">New booking</button>
           <nav className="mt-6 space-y-1" aria-label="Main">
-            {NAV.map((n) => <NavLink key={n.to} to={n.to} className={linkClass}><Icon d={n.icon} />{n.label}</NavLink>)}
+            {navItems.map((n) => <NavLink key={n.to} to={n.to} className={linkClass}><Icon d={n.icon} />{n.label}</NavLink>)}
           </nav>
           <div className="mt-auto border-t border-white/15 pt-4">
             <p className="truncate text-sm font-semibold">{user.name}</p>
@@ -78,11 +99,25 @@ export default function AppLayout() {
             </div>
           </header>
 
+          {canSeeBilling && tenant.subscriptionStatus === 'past_due' && (
+            <div role="alert" className="flex flex-wrap items-center justify-between gap-2 bg-danger px-4 py-2.5 text-sm text-white sm:px-8">
+              <span><strong>Your last payment failed.</strong> Update your payment method to keep your {planLabel(tenant.plan)} plan.</span>
+              <Link to="/app/billing" className="font-semibold underline underline-offset-4">Fix billing</Link>
+            </div>
+          )}
+          {canSeeBilling && tenant.cancelAtPeriodEnd && tenant.subscriptionStatus !== 'past_due' && tenant.currentPeriodEnd && (
+            <div role="status" className="flex flex-wrap items-center justify-between gap-2 bg-signal/30 px-4 py-2.5 text-sm sm:px-8">
+              <span>Your {planLabel(tenant.plan)} plan ends on <strong>{shortDate(tenant.currentPeriodEnd)}</strong>.</span>
+              <Link to="/app/billing" className="font-semibold underline underline-offset-4">Keep my plan</Link>
+            </div>
+          )}
+
           <main className="px-4 pb-28 pt-6 sm:px-8 lg:pb-10 lg:pt-8"><Outlet /></main>
 
           {/* Mobile bottom tabs */}
-          <nav aria-label="Main" className="fixed inset-x-0 bottom-0 z-20 grid grid-cols-2 border-t border-line bg-white pb-[env(safe-area-inset-bottom)] lg:hidden">
-            {NAV.map((n) => (
+          <nav aria-label="Main" className="fixed inset-x-0 bottom-0 z-20 grid border-t border-line bg-white pb-[env(safe-area-inset-bottom)] lg:hidden"
+            style={{ gridTemplateColumns: `repeat(${navItems.length}, minmax(0, 1fr))` }}>
+            {navItems.map((n) => (
               <NavLink key={n.to} to={n.to}
                 className={({ isActive }) => `flex flex-col items-center gap-1 py-2.5 text-xs font-medium ${isActive ? 'text-harbor' : 'text-ink/50'}`}>
                 <Icon d={n.icon} />{n.label}

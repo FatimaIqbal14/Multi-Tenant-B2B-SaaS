@@ -1,4 +1,4 @@
-import { Navigate, Route, Routes } from 'react-router-dom';
+import { Navigate, Outlet, Route, Routes } from 'react-router-dom';
 import { useAuth } from './lib/AuthContext.jsx';
 import Login from './pages/Login.jsx';
 import Register from './pages/Register.jsx';
@@ -8,11 +8,19 @@ import ResetPassword from './pages/ResetPassword.jsx';
 import AppLayout from './components/AppLayout.jsx';
 import CalendarPage from './pages/CalendarPage.jsx';
 import BookingsListPage from './pages/BookingsListPage.jsx';
+import BillingPage from './pages/BillingPage.jsx';
+import PlansPage from './pages/PlansPage.jsx';
 
 function Protected({ children }) {
   const { session, loading } = useAuth();
   if (loading) return <p className="p-10 text-ink/60">Loading…</p>;
   return session ? children : <Navigate to="/login" replace />;
+}
+
+/** Billing is for owners and admins; members are sent back to the calendar (the API enforces it too). */
+function RoleGate({ roles }) {
+  const { session } = useAuth();
+  return roles.includes(session.user.role) ? <Outlet /> : <Navigate to="/app/calendar" replace />;
 }
 
 function GuestOnly({ children }) {
@@ -35,6 +43,10 @@ export default function App() {
         <Route index element={<Navigate to="calendar" replace />} />
         <Route path="calendar" element={<CalendarPage />} />
         <Route path="bookings" element={<BookingsListPage />} />
+        <Route element={<RoleGate roles={['owner', 'admin']} />}>
+          <Route path="billing" element={<BillingPage />} />
+          <Route path="billing/plans" element={<PlansPage />} />
+        </Route>
       </Route>
 
       <Route path="*" element={<Navigate to="/login" replace />} />

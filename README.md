@@ -2,13 +2,14 @@
 
 A multi-tenant booking platform where every organization gets its own private calendar, enforced **by the database itself** with PostgreSQL Row-Level Security.
 
-> **Status: Week 2 of the internship track — Booking APIs & Calendar UI ✅** (Week 1: Architecture & Multi-Tenant Schema ✅)
+> **Status: Week 3 of the internship track: Payments, Webhooks & Pricing UI ✅** (Week 1: Architecture & Multi-Tenant Schema ✅ · Week 2: Booking APIs & Calendar UI ✅)
 
 | Layer | Technology |
 |---|---|
 | Frontend | React 18, Vite, Tailwind CSS 3, React Router, Zod |
 | Backend | Node.js 20, Express 4, Zod, JWT (httpOnly cookie), bcrypt |
 | Database | PostgreSQL 16 with Row-Level Security |
+| Payments | Stripe (Checkout, Billing, Customer Portal, Webhooks) |
 | Infrastructure | Docker Compose |
 
 ---
@@ -16,6 +17,7 @@ A multi-tenant booking platform where every organization gets its own private ca
 ## Table of contents
 1. [Week 1 deliverables](#week-1-deliverables)
    - [Week 2 deliverables](#week-2-deliverables)
+   - [Week 3 deliverables](#week-3-deliverables)
 2. [Quick start (Docker, one command)](#quick-start-docker-one-command)
 3. [Running without Docker (installing PostgreSQL)](#running-without-docker)
 4. [Architecture & tenant isolation](#architecture--tenant-isolation)
@@ -24,13 +26,14 @@ A multi-tenant booking platform where every organization gets its own private ca
 7. [Authentication UI](#authentication-ui)
 8. [Booking APIs (Week 2)](#booking-apis-week-2): [idempotency](#idempotency-how-retries-never-double-book) · [error schema](#error-response-schema) · [reference](#api-reference) · [Postman](#postman--insomnia-collection)
 9. [Booking calendar UI (Week 2)](#booking-calendar-ui-week-2)
-10. [Testing](#testing)
-11. [Environment variables](#environment-variables)
-12. [Seed data](#seed-data)
-13. [Project structure](#project-structure)
-14. [Design decisions](#design-decisions)
-15. [Troubleshooting](#troubleshooting)
-16. [Roadmap](#roadmap)
+10. [Payments, webhooks and billing UI (Week 3)](#payments-webhooks-and-billing-ui-week-3): [Stripe setup](#stripe-setup-10-minutes) · [webhooks](#webhook-reliability) · [UI](#billing-ui)
+11. [Testing](#testing)
+12. [Environment variables](#environment-variables)
+13. [Seed data](#seed-data)
+14. [Project structure](#project-structure)
+15. [Design decisions](#design-decisions)
+16. [Troubleshooting](#troubleshooting)
+17. [Roadmap](#roadmap)
 
 ---
 
@@ -63,6 +66,21 @@ A multi-tenant booking platform where every organization gets its own private ca
 | Mobile responsive | ✅ | sidebar → top bar + bottom tabs, bottom-sheet dialogs, dot calendar |
 
 New in Week 2 on top of the brief: role-based edit/delete rules, per-request ids, and automated API (13 checks) and UI tests.
+
+### Week 3 deliverables
+
+| Requirement | Status | Where |
+|---|---|---|
+| Stripe backend integration for subscriptions | ✅ | `server/src/routes/billing.js` (Checkout, change plan, resume, portal, sync) |
+| Secure webhook handler with signature verification | ✅ | `server/src/routes/webhooks.js` (raw body + `constructEvent`) |
+| Duplicate webhook handling | ✅ | `stripe_events` table + `stripe_event_begin()` row lock, `server/src/billing/webhooks.js` |
+| Retry logic | ✅ | failed events return `500` so Stripe redelivers; transient errors retried with backoff (`lib/retry.js`) |
+| Pricing / plans page + Stripe Checkout flow | ✅ | `client/src/pages/PlansPage.jsx` |
+| Billing history page (past invoices) | ✅ | `client/src/pages/BillingPage.jsx` |
+| Plan upgrade / downgrade UI | ✅ | confirm dialog with proration explanation; downgrade to Free = cancel at period end |
+| Webhook-driven state changes in the UI | ✅ | `lib/useBilling.js` polling, post-checkout confirmation, payment-failed banner, live sidebar badge |
+
+Also new: `npm run stripe:setup` (creates products and prices in your own Stripe test account), a self-healing **sync** fallback for when webhooks can't reach a laptop, and 27 billing tests plus 4 billing UI tests.
 
 Beyond the brief (Week 1): a runnable **isolation test suite** (`npm run test:isolation`) that attacks the database as a tenant and proves it holds.
 
@@ -177,6 +195,8 @@ erDiagram
     TENANTS ||--o{ BOOKINGS : "owns"
     TENANTS ||--o{ PASSWORD_RESET_TOKENS : "scopes"
     TENANTS ||--o{ IDEMPOTENCY_KEYS : "scopes"
+    TENANTS ||--o| SUBSCRIPTIONS : "has one"
+    TENANTS ||--o{ INVOICES : "billed"
     ROLES ||--o{ USERS : "assigned to"
     USERS ||--o{ BOOKINGS : "created_by"
     USERS ||--o{ PASSWORD_RESET_TOKENS : "requests"
@@ -187,6 +207,7 @@ erDiagram
         text slug UK "subdomain, globally unique"
         text plan "free | pro | enterprise"
         text timezone
+        text stripe_customer_id UK "Week 3, set at first checkout"
         jsonb settings
         timestamptz created_at
         timestamptz updated_at
@@ -219,6 +240,33 @@ erDiagram
         text status "pending | confirmed | cancelled"
         text notes
     }
+    SUBSCRIPTIONS {
+        uuid tenant_id PK "RLS, one live subscription per tenant"
+        text stripe_subscription_id UK
+        text stripe_item_id
+        text plan "free | pro | enterprise"
+        text interval "month | year"
+        text status "active | past_due | canceled ..."
+        boolean cancel_at_period_end
+        timestamptz current_period_end
+    }
+    INVOICES {
+        text id PK "Stripe invoice id"
+        uuid tenant_id FK "RLS"
+        text number
+        text status "paid | open | void | uncollectible"
+        integer total "cents"
+        text hosted_invoice_url
+        text invoice_pdf
+        timestamptz created_at
+    }
+    STRIPE_EVENTS {
+        text id PK "evt_..., the idempotency key. NOT tenant-scoped, no direct access for app_user"
+        text type
+        text status "processing | processed | failed"
+        integer attempts
+        text last_error
+    }
     IDEMPOTENCY_KEYS {
         uuid tenant_id PK "RLS, part of composite PK"
         text key PK "client-generated, 8-200 chars"
@@ -238,7 +286,7 @@ erDiagram
     }
 ```
 
-**Isolation boundary:** every table except `tenants` is scoped by `tenant_id`; `tenants` is scoped by its own `id`. All six tables have RLS enabled.
+**Isolation boundary:** every table except `tenants` is scoped by `tenant_id`; `tenants` is scoped by its own `id`. All tenant-owned tables have RLS enabled. `stripe_events` is global (a webhook arrives before we know the tenant), so the runtime role has **no direct access** to it; it is reachable only through narrow `SECURITY DEFINER` functions.
 
 ---
 
@@ -335,15 +383,18 @@ Every error, from every endpoint, has the same shape:
 
 | HTTP | `code` | Meaning |
 |---|---|---|
-| 400 | `BAD_REQUEST`, `IDEMPOTENCY_KEY_REQUIRED`, `IDEMPOTENCY_KEY_INVALID`, `INVALID_TOKEN` | Malformed request |
+| 400 | `BAD_REQUEST`, `IDEMPOTENCY_KEY_REQUIRED`, `IDEMPOTENCY_KEY_INVALID`, `INVALID_TOKEN`, `INVALID_SIGNATURE` | Malformed request / bad webhook signature |
 | 401 | `UNAUTHENTICATED`, `INVALID_CREDENTIALS` | Not signed in / wrong credentials |
 | 403 | `FORBIDDEN` | Signed in but not allowed (e.g. a member editing someone else's booking) |
 | 404 | `NOT_FOUND` | Missing, **or belongs to another tenant** (deliberately indistinguishable) |
-| 409 | `CONFLICT` | Unique constraint (e.g. email already registered) |
+| 402 | `CARD_ERROR` | Stripe declined a card |
+| 409 | `CONFLICT`, `ALREADY_SUBSCRIBED`, `NO_SUBSCRIPTION`, `NO_CUSTOMER` | Conflict with current state |
 | 413 | `PAYLOAD_TOO_LARGE` | Body over 100 KB |
 | 422 | `VALIDATION_ERROR`, `IDEMPOTENCY_KEY_REUSED` | Valid JSON, invalid content |
 | 429 | `RATE_LIMITED` | Too many auth attempts |
-| 500 | `INTERNAL_ERROR` | Unexpected; details are logged, never leaked |
+| 500 | `INTERNAL_ERROR`, `WEBHOOK_PROCESSING_FAILED` | Unexpected; details are logged, never leaked |
+| 502 | `UPSTREAM_ERROR` | Stripe is having trouble (the UI offers Retry) |
+| 503 | `BILLING_NOT_CONFIGURED`, `BILLING_NOT_SET_UP` | Stripe keys missing / `stripe:setup` not run |
 
 ### Validation rules
 
@@ -385,6 +436,15 @@ Base URL `/api`.
 | GET | `/bookings/:id` | cookie | One booking, including `createdBy` |
 | PATCH | `/bookings/:id` | cookie | Partial update (200) |
 | DELETE | `/bookings/:id` | cookie | Delete (204) |
+| GET | `/billing/plans` | cookie | Plan catalogue (prices in cents, features) |
+| GET | `/billing` | cookie, owner/admin | Plan, subscription status, `canManage`, whether Stripe/webhooks are configured |
+| GET | `/billing/invoices` | cookie, owner/admin | Invoice history from our database |
+| POST | `/billing/checkout` | owner + `Idempotency-Key` | `{ plan, interval }` → `{ url }` of a hosted Stripe Checkout page (201) |
+| POST | `/billing/change-plan` | owner + `Idempotency-Key` | `{ plan: free\|pro\|enterprise, interval? }`: upgrade/downgrade (prorated) or schedule cancellation |
+| POST | `/billing/resume` | owner | Undo a scheduled cancellation |
+| POST | `/billing/portal` | owner | `{ url }` of Stripe's customer portal (payment method, invoices) |
+| POST | `/billing/sync` | owner/admin | Pull subscription + invoices from Stripe now |
+| POST | `/webhooks/stripe` | Stripe signature | Webhook endpoint (never uses the session cookie) |
 
 Example create:
 
@@ -428,17 +488,125 @@ Known limits (planned): bookings must start and end on the same day in the form,
 
 ---
 
+## Payments, webhooks and billing UI (Week 3)
+
+### How it fits together
+
+```mermaid
+sequenceDiagram
+    participant U as Owner (browser)
+    participant API as Slotwise API
+    participant S as Stripe
+    participant DB as PostgreSQL
+    U->>API: POST /billing/checkout {plan, interval} (Idempotency-Key)
+    API->>S: create customer (once) + Checkout Session
+    API-->>U: { url }
+    U->>S: pays on the hosted Checkout page (card never touches us)
+    S-->>U: redirect to /app/billing?checkout=success
+    S->>API: POST /webhooks/stripe (signed event)
+    API->>API: verify signature on the RAW body
+    API->>DB: BEGIN, claim event id (row lock)
+    API->>S: re-fetch the subscription (latest truth)
+    API->>DB: store subscription, set tenants.plan, COMMIT
+    U->>API: UI polls GET /billing
+    API-->>U: plan = Pro  → toast "You're on Pro"
+```
+
+The page does not trust the redirect: it shows *"Confirming your payment…"* and polls until the webhook has been processed. If nothing arrives after about 6 seconds (for example no Stripe CLI is running locally), it calls `POST /billing/sync` to pull the state from Stripe directly, so the flow works either way.
+
+### Stripe setup (10 minutes)
+
+Everything uses Stripe **test mode**: no real money, no business verification.
+
+1. Create a free account at https://dashboard.stripe.com/register and stay in **Test mode**.
+2. Copy your **Secret key** (`sk_test_…`) from https://dashboard.stripe.com/test/apikeys into `.env` as `STRIPE_SECRET_KEY`.
+3. Create the products and prices (monthly and yearly for Pro and Enterprise) in your account. Safe to re-run:
+   ```bash
+   cd server
+   npm run stripe:setup
+   ```
+   It also prints a `STRIPE_PORTAL_CONFIGURATION_ID=bpc_…` line: add it to `.env`.
+4. Install the [Stripe CLI](https://docs.stripe.com/stripe-cli) (Windows: download `stripe_…_windows_x86_64.zip` from https://github.com/stripe/stripe-cli/releases, unzip, and run `stripe.exe`; or `scoop install stripe`). Then:
+   ```bash
+   stripe login
+   stripe listen --forward-to localhost:4000/api/webhooks/stripe
+   ```
+   It prints `Ready! Your webhook signing secret is whsec_…`. Put that in `.env` as `STRIPE_WEBHOOK_SECRET` and **restart the API**. Leave this terminal running while you test.
+5. Sign in as an owner (`owner@brightside.test` / `Password123!`) → **Billing** → **See plans and upgrade** → pay with Stripe's test card.
+
+| Test card | Result |
+|---|---|
+| `4242 4242 4242 4242` | Succeeds (any future expiry, any CVC, any postcode) |
+| `4000 0000 0000 9995` | Declined (insufficient funds) on Checkout |
+| `4000 0000 0000 0341` | Attaches fine, but **later charges fail**: use it to see the payment-failed banner |
+
+Without any Stripe keys the app still works; the Billing page just explains what is missing. Without `STRIPE_WEBHOOK_SECRET`, payments started in the app still sync (see above), but changes made inside Stripe's own pages appear only after **Refresh from Stripe**.
+
+> `stripe trigger …` fixtures belong to Stripe's own throw-away customers, not to a Slotwise tenant, so they are acknowledged and ignored (`ignored_unknown_customer`). Test with a real Checkout instead.
+
+### Webhook reliability
+
+Webhook endpoints are public URLs, and Stripe delivers events **at least once**, possibly **twice**, possibly **out of order**. The handler is built for that:
+
+| Concern | How it is handled |
+|---|---|
+| Forged requests | Signature verified with `stripe.webhooks.constructEvent` on the **raw** body (the route is mounted before `express.json()`); mismatch or tampering → `400 INVALID_SIGNATURE`, nothing runs |
+| Duplicate deliveries | Event ids live in `stripe_events`. `stripe_event_begin()` inserts and **locks** the row inside the processing transaction, so a second delivery returns `duplicate` without touching anything |
+| Simultaneous duplicates | The second request waits on that row lock and then sees `processed` (tested with 6 parallel deliveries: exactly one is processed) |
+| Out-of-order events | Events are only a *trigger*. The handler re-fetches the current subscription/invoice from Stripe, so a stale event cannot overwrite newer state. It also ignores a late event about an old, already ended subscription |
+| Processing failure | The whole transaction rolls back, the failure is recorded (`status=failed`, `attempts`, `last_error`), and the endpoint answers **500** so Stripe **redelivers automatically** with exponential backoff. The retry then succeeds (`attempts = 2`) |
+| Transient errors (deadlock, dropped DB connection, Stripe 5xx) | Retried in-process with exponential backoff and jitter before giving up (`lib/retry.js`) |
+| Unknown customers / unhandled types | Acknowledged with `200` so Stripe doesn't retry forever |
+| Tenant isolation | The tenant is found from the Stripe customer id through a `SECURITY DEFINER` function; after that the transaction runs with RLS scoped to that tenant. The Stripe SDK is also pinned to a fixed API version, so response shapes never change underneath us |
+
+Events handled: `customer.subscription.created|updated|deleted|paused|resumed`, `invoice.created|finalized|updated|paid|payment_succeeded|payment_failed|voided|marked_uncollectible`, `checkout.session.completed`.
+
+Outbound Stripe calls use `maxNetworkRetries: 2` and send an **idempotency key** (the client's `Idempotency-Key`, scoped to the tenant) so a double-click can never create two checkout sessions or two customers.
+
+### Plans and rules
+
+| Plan | Monthly | Yearly |
+|---|---|---|
+| Free | $0 | $0 |
+| Pro | $29 | $290 |
+| Enterprise | $99 | $990 |
+
+- A tenant's `plan` is **derived from its subscription**, never set by hand. `active`, `trialing` and `past_due` (a grace period while Stripe retries the card) keep the paid plan; anything else (canceled, unpaid, incomplete) means Free.
+- **Upgrade** (or any paid ↔ paid change, or monthly ↔ yearly): immediate, with proration.
+- **Downgrade to Free**: schedules cancellation at the end of the paid period; the owner keeps the plan until then and can press *Keep my plan* to undo it.
+- Only the **owner** can change plans or open the portal; **admins** can view billing and invoices; **members** have no billing access (UI hides it, API returns `403`).
+- Plan limits listed on the pricing cards are descriptive in Week 3; enforcing them is a later step.
+
+### Billing UI
+
+| Route | Screen |
+|---|---|
+| `/app/billing` | Current plan card (status pill, renewal/end date, amount), *Change plan*, *Keep my plan*, *Payment method & invoices* (Stripe portal), **billing history** (table on desktop, cards on phones, with *View* and *PDF* links), manual *Refresh from Stripe* |
+| `/app/billing/plans` | Pricing cards with a **Monthly / Yearly** toggle. Buttons adapt: *Upgrade to Pro* (opens Stripe Checkout), *Upgrade*, *Downgrade*, *Switch to yearly billing*, *Current plan*. Changes ask for confirmation and explain proration |
+
+**Webhook-driven changes appear without reloading:**
+
+- after Checkout the page shows *Confirming your payment…*, then a toast and the new plan the moment the webhook (or the sync fallback) lands;
+- the billing page refetches every 15 s while visible and when the tab regains focus; if the plan/status changed underneath you (a renewal, a cancellation made in the portal), a toast says so;
+- the whole app refreshes the session every 30 s: the sidebar **plan badge** updates, a red **"Your last payment failed"** banner appears for owners and admins when status becomes `past_due`, and an amber banner counts down a scheduled cancellation;
+- returning from the Stripe portal triggers a sync automatically.
+
+---
+
 ## Testing
 
 ```bash
 # from server/  (API running + database seeded)
-npm run test:isolation   # 8 RLS checks, incl. the new idempotency_keys table
+npm run test:isolation   # 9 RLS checks, incl. idempotency_keys, subscriptions, invoices and the locked-down stripe_events
 npm run test:api         # 13 end-to-end checks: idempotency (replay, reuse, 8 concurrent), validation, RBAC, cross-tenant 404s
-npm test                 # both
+npm run test:billing     # 27 checks: real webhook signatures, duplicates, 6 parallel deliveries, out-of-order, failure + redelivery, checkout, change-plan, portal, sync
+npm test                 # all three
 
 # from client/  (API running + database seeded)
-npm test                 # renders the real app in jsdom against the real API: login, calendar, list, detail, create, validation, retry logic
+npm test                 # 6 UI tests in jsdom: real-API tests (login, calendar, list, detail, create, retry logic) and mocked-API billing tests (checkout return + webhook arrival, payment-failed banner, role gating, upgrade confirmation, checkout start)
 ```
+
+The billing tests run the API in-process with a **fake Stripe client** (no network, no keys needed) but use Stripe's **real** webhook signing and verification code. Calls to the real Stripe API happen only when you use the app with your test keys.
 
 In Docker: `docker compose exec server npm test`.
 
@@ -458,6 +626,9 @@ Validated at startup with Zod (`server/src/config/env.js`); the API refuses to b
 | `JWT_EXPIRES_IN` | Session lifetime (default `7d`) |
 | `CLIENT_ORIGIN` | Allowed CORS origin and reset-link base |
 | `PORT`, `NODE_ENV` | API port and mode |
+| `STRIPE_SECRET_KEY` | *(optional)* `sk_test_…`; enables Checkout, plan changes, portal, sync |
+| `STRIPE_WEBHOOK_SECRET` | *(optional)* `whsec_…`; enables the webhook endpoint |
+| `STRIPE_PORTAL_CONFIGURATION_ID` | *(optional)* `bpc_…`; printed by `npm run stripe:setup` |
 
 Docker Compose overrides the two connection URLs so the host is `db`.
 
@@ -469,11 +640,11 @@ Every seeded account uses the password **`Password123!`**.
 
 | Organization (`slug`) | Plan | Timezone | Accounts |
 |---|---|---|---|
-| Brightside Dental (`brightside-dental`) | pro | America/New_York | `owner@brightside.test`, `admin@brightside.test`, `frontdesk@brightside.test` |
-| Northwind Physio (`northwind-physio`) | enterprise | Europe/London | `owner@northwind.test`, `admin@northwind.test`, `therapist@northwind.test` |
+| Brightside Dental (`brightside-dental`) | free | America/New_York | `owner@brightside.test`, `admin@brightside.test`, `frontdesk@brightside.test` |
+| Northwind Physio (`northwind-physio`) | free | Europe/London | `owner@northwind.test`, `admin@northwind.test`, `therapist@northwind.test` |
 | Atlas Coworking (`atlas-coworking`) | free | Asia/Karachi | `owner@atlas.test`, `admin@atlas.test`, `community@atlas.test` |
 
-Each organization has 5 bookings (confirmed / pending / cancelled) dated relative to today. The seed is idempotent; `npm run seed:reset` wipes and re-seeds.
+All three start on the **Free** plan (a plan only changes through Stripe). Each organization has 5 bookings (confirmed / pending / cancelled) dated relative to today. The seed is idempotent; `npm run seed:reset` wipes and re-seeds.
 
 ---
 
@@ -485,27 +656,28 @@ slotwise/
 ├── .env.example
 ├── server/
 │   ├── Dockerfile
-│   ├── scripts/                # verify-isolation.js, verify-bookings-api.js
+│   ├── scripts/                # verify-isolation.js, verify-bookings-api.js, verify-billing.js, stripe-setup.js
 │   └── src/
 │       ├── config/env.js       # Zod env validation
 │       ├── db/
-│       │   ├── migrations/     # 001_init, 002_rls, 003_idempotency_and_booking_rules
+│       │   ├── migrations/     # 001_init, 002_rls, 003_idempotency_and_booking_rules, 004_billing
 │       │   ├── pool.js         # runtime pool + withTenant() + resolveTenant()
 │       │   ├── admin.js        # owner pool (migrate/seed only)
 │       │   ├── migrate.js      # tiny migration runner (+ creates app_user)
 │       │   └── seed.js
-│       ├── lib/                # schemas, bookingSchemas, idempotency, HttpError, asyncRouter
+│       ├── billing/            # plans.js, stripeClient.js, sync.js (subscription/invoice upserts), webhooks.js (event processor)
+│       ├── lib/                # schemas, bookingSchemas, idempotency, retry, HttpError, asyncRouter
 │       ├── middleware/         # auth, validate, errorHandler
-│       ├── routes/             # auth.js, tenants.js, bookings.js
+│       ├── routes/             # auth.js, tenants.js, bookings.js, billing.js, webhooks.js
 │       ├── app.js
 │       └── index.js
 └── client/
     ├── Dockerfile
     ├── tests/                  # jsdom UI + retry tests
     └── src/
-        ├── components/         # AppLayout, Modal, BookingFormModal, BookingDetailModal, BookingRow, States, Field, ...
-        ├── lib/                # api (retry), toast, dates, useApi, validation, useForm, AuthContext, BookingsContext
-        └── pages/              # Calendar, BookingsList, Onboarding, Login, Register, ForgotPassword, ResetPassword
+        ├── components/         # AppLayout, Modal, BookingFormModal, BookingDetailModal, BillingBits, States, Field, ...
+        ├── lib/                # api (retry), toast, dates, money, useApi, useBilling, validation, useForm, AuthContext, BookingsContext
+        └── pages/              # Calendar, BookingsList, Billing, Plans, Onboarding, Login, Register, ForgotPassword, ResetPassword
 ```
 `docs/postman/` holds the API collection.
 
@@ -524,6 +696,12 @@ slotwise/
 - **One standard error envelope** with a machine-readable `code`, so the frontend branches on `code`/`status` instead of parsing messages.
 - **Retry only what is safe**: blind retries of non-idempotent writes are how duplicate bookings happen; the client never retries a `POST` without an `Idempotency-Key`.
 - **`404` instead of `403` across tenants**, so IDs of other organizations can't be probed.
+- **Webhook events are triggers, not truth.** Each handler re-fetches the object from Stripe, which removes ordering bugs and any dependence on the payload's shape across API versions. The cost is one extra API call per event.
+- **Idempotency by event id inside the processing transaction**: the claim, the data changes and the "done" mark commit together, so a crash can never leave an event half-applied.
+- **Stripe SDK pinned to an exact version** (17.7.0, API `2025-02-24.acacia`): upgrades are deliberate, never silent.
+- **Hosted Stripe Checkout and Customer Portal** instead of custom card forms: card data never touches our servers (smallest PCI scope) and SCA/3-D Secure is handled by Stripe.
+- **Plan is derived from the subscription**, one source of truth; the UI trusts our database and stays fast, while `sync` can always repair drift.
+- **Prices found by `lookup_key`**, so there are no price ids to copy between environments.
 - **Zod on both sides** gives instant UX feedback while the server stays the source of truth.
 
 ---
@@ -539,6 +717,10 @@ slotwise/
 | Hot reload not working on Windows | Already handled with polling; restart with `docker compose restart client` |
 | `/api` calls fail in the browser | Confirm `http://localhost:4000/api/health` responds |
 | `relation "idempotency_keys" does not exist` | Run the new migration: `npm run migrate` (Docker does this on start) |
+| Billing page says "Stripe isn't configured" | Add `STRIPE_SECRET_KEY` to `.env` and restart the API |
+| `The Pro monthly price doesn't exist in Stripe yet` | Run `npm run stripe:setup` once |
+| Paid, but the plan stays Free | Make sure `stripe listen` is running and `STRIPE_WEBHOOK_SECRET` is set (restart the API). Or press **Refresh from Stripe** |
+| Webhook returns `400 INVALID_SIGNATURE` | The `whsec_` in `.env` doesn't match the running `stripe listen`. Copy the one it printed, then restart |
 | Calendar looks empty | Seed bookings are dated relative to the day you seeded. Run `npm run seed:reset`, or create some |
 
 ---
@@ -547,5 +729,5 @@ slotwise/
 
 - [x] **Week 1:** Architecture, multi-tenant schema, RLS, auth UI
 - [x] **Week 2:** Idempotent booking APIs, error schema, Postman collection, calendar/list UI, toasts and retry
-- [ ] **Week 3:** Stripe subscriptions, pricing page, checkout, billing history, webhooks with retry logic
+- [x] **Week 3:** Stripe subscriptions, pricing page, checkout, billing history, signed and idempotent webhooks with retries
 - [ ] **Week 4:** Real-time collaborative notes (Yjs CRDT + presence), Redis tenant-config cache, zero-downtime migrations, deployment

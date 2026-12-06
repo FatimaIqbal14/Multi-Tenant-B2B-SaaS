@@ -115,8 +115,20 @@ router.get('/me', requireAuth, async (req, res) => {
     const u = await db.query(
       `SELECT u.id, u.name, u.email, r.name AS role FROM users u
          JOIN roles r ON r.id = u.role_id AND r.tenant_id = u.tenant_id WHERE u.id = $1`, [userId]);
-    const t = await db.query('SELECT id, name, slug, plan, timezone FROM tenants');
-    return { user: u.rows[0], tenant: t.rows[0] };
+    const t = await db.query(
+      `SELECT t.id, t.name, t.slug, t.plan, t.timezone, s.status AS subscription_status,
+              s.cancel_at_period_end, s.current_period_end
+         FROM tenants t LEFT JOIN subscriptions s ON s.tenant_id = t.id`);
+    const r = t.rows[0];
+    return {
+      user: u.rows[0],
+      tenant: {
+        id: r.id, name: r.name, slug: r.slug, plan: r.plan, timezone: r.timezone,
+        subscriptionStatus: r.subscription_status ?? null,
+        cancelAtPeriodEnd: r.cancel_at_period_end ?? false,
+        currentPeriodEnd: r.current_period_end?.toISOString() ?? null,
+      },
+    };
   });
   if (!data.user) throw new HttpError(401, 'Please sign in to continue.');
   res.json(data);

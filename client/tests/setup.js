@@ -1,3 +1,8 @@
+import { configure } from '@testing-library/react';
+
+// Pages load data asynchronously; give findBy*/waitFor room when the machine is busy (CI, parallel test files).
+configure({ asyncUtilTimeout: 6000 });
+
 // Route relative /api calls to the real API and keep the session cookie like a browser would.
 let cookie = '';
 const realFetch = globalThis.fetch;

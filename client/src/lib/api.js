@@ -7,7 +7,10 @@ export class ApiError extends Error {
     this.requestId = requestId;
   }
   /** Worth offering a "Retry" button for: the problem is probably temporary. */
-  get isTransient() { return this.status === 0 || this.status >= 500 || this.status === 429; }
+  get isTransient() {
+    if (this.code.startsWith('BILLING_NOT')) return false;      // a setup problem, not a blip
+    return this.status === 0 || this.status >= 500 || this.status === 429;
+  }
 }
 
 const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
@@ -48,7 +51,8 @@ async function request(path, { method = 'GET', body, headers = {}, onRetry, maxA
     const data = await res.json().catch(() => ({}));
     if (res.ok) return data;
 
-    if (RETRYABLE_STATUS.has(res.status) && attempt < attempts) {
+    const notConfigured = String(data.error?.code ?? '').startsWith('BILLING_NOT');   // retrying can't fix missing keys
+    if (RETRYABLE_STATUS.has(res.status) && attempt < attempts && !notConfigured) {
       onRetry?.(attempt + 1, attempts);
       await sleep(backoffMs(attempt, res.headers.get('Retry-After')));
       continue;
@@ -63,6 +67,8 @@ async function request(path, { method = 'GET', body, headers = {}, onRetry, maxA
 export function describeError(err) {
   if (!(err instanceof ApiError)) return { title: 'Something went wrong', message: 'Please try again.' };
   if (err.status === 0) return { title: 'You appear to be offline', message: 'We tried several times and couldn’t reach the server.' };
+  if (err.code.startsWith('BILLING_NOT')) return { title: 'Billing isn’t set up yet', message: err.message };
+  if (err.status === 402) return { title: 'Your card was declined', message: err.message };
   if (err.status >= 500) return { title: 'Something went wrong on our side', message: err.requestId ? `Reference: ${err.requestId.slice(0, 8)}` : 'Please try again.' };
   if (err.status === 429) return { title: 'Too many requests', message: 'Wait a moment and try again.' };
   if (err.status === 403) return { title: 'You don’t have permission', message: err.message };
@@ -95,6 +101,16 @@ export const api = {
     try { await request(`/bookings/${id}`, { method: 'DELETE', ...opts }); }
     catch (e) { if (!(e instanceof ApiError && e.status === 404)) throw e; } // already gone (e.g. a retry after success) = done
   },
+
+  // billing (owner/admin only; the server enforces it)
+  getPlans: () => request('/billing/plans'),
+  getBilling: () => request('/billing'),
+  getInvoices: () => request('/billing/invoices'),
+  startCheckout: (body, key) => request('/billing/checkout', { method: 'POST', body, headers: { 'Idempotency-Key': key } }),
+  changePlan: (body, key, opts) => request('/billing/change-plan', { method: 'POST', body, headers: { 'Idempotency-Key': key }, ...opts }),
+  resumePlan: () => request('/billing/resume', { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() } }),
+  openPortal: () => request('/billing/portal', { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() } }),
+  syncBilling: () => request('/billing/sync', { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() } }),
 };
 
 /** acme.localhost:5173 or acme.slotwise.app -> "acme". Plain localhost -> null. */

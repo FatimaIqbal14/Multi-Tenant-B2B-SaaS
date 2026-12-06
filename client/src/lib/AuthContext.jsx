@@ -19,7 +19,10 @@ export function AuthProvider({ children }) {
     return () => window.removeEventListener('auth:expired', expire);
   }, []);
 
+  /** Re-read the session (plan, subscription status) after billing changes, without a loading flash. */
+  const refresh = useCallback(() => api.me().then(setSession).catch(() => {}), []);
+
   const signOut = useCallback(async () => { await api.logout(); setSession(null); }, []);
-  const value = useMemo(() => ({ session, setSession, loading, signOut }), [session, loading, signOut]);
+  const value = useMemo(() => ({ session, setSession, loading, signOut, refresh }), [session, loading, signOut, refresh]);
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

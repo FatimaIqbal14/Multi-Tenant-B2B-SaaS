@@ -23,10 +23,14 @@ await check('runtime role is not a superuser and cannot bypass RLS', async () =>
 });
 
 await check('no tenant context => zero rows in every table', async () => {
-  for (const t of ['tenants', 'roles', 'users', 'bookings', 'password_reset_tokens', 'idempotency_keys']) {
+  for (const t of ['tenants', 'roles', 'users', 'bookings', 'password_reset_tokens', 'idempotency_keys', 'subscriptions', 'invoices']) {
     const { rows } = await pool.query(`SELECT count(*)::int AS n FROM ${t}`);
     assert.equal(rows[0].n, 0, `${t} leaked ${rows[0].n} rows`);
   }
+});
+
+await check('stripe_events is not readable by the runtime role (only via SECURITY DEFINER functions)', async () => {
+  await assert.rejects(pool.query('SELECT * FROM stripe_events'), (e) => e.code === '42501');
 });
 
 await check('tenant A only sees its own bookings, users and roles', async () => {

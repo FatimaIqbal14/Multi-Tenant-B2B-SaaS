@@ -67,8 +67,8 @@ async function main() {
     await client.query('BEGIN');
     for (const org of orgs) {
       const t = await client.query(
-        'INSERT INTO tenants (name, slug, plan, timezone) VALUES ($1,$2,$3,$4) RETURNING id',
-        [org.name, org.slug, org.plan, org.timezone]);
+        'INSERT INTO tenants (name, slug, timezone) VALUES ($1,$2,$3) RETURNING id',   // plan defaults to 'free'; it only changes through Stripe
+        [org.name, org.slug, org.timezone]);
       const tenantId = t.rows[0].id;
 
       const roleIds = {};

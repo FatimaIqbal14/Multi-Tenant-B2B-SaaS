@@ -1,6 +1,6 @@
 {
   "info": {
-    "name": "Slotwise API (Week 2)",
+    "name": "Slotwise API (Weeks 2-3)",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
     "description": "Run the folders top to bottom.\n\n1. Auth / Login (Postman stores the session cookie automatically).\n2. Bookings: create -> replay (same Idempotency-Key) -> key reuse -> get -> patch -> delete.\n\nThe `idempotencyKey` variable is generated once and reused on purpose, so the replay request proves idempotency. The last request clears it.\n\nInsomnia: File > Import > this JSON file."
   },
@@ -559,6 +559,340 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('404 standard error', () => { pm.response.to.have.status(404); const e = pm.response.json().error; pm.expect(e.code).to.eql('NOT_FOUND'); pm.expect(e).to.have.property('requestId'); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Billing (Week 3)",
+      "description": "Log in as an OWNER first (Auth > Login). Needs STRIPE_SECRET_KEY on the server for checkout/portal/change-plan; /plans always works.",
+      "item": [
+        {
+          "name": "List plans",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "description": "",
+            "url": {
+              "raw": "{{baseUrl}}/billing/plans",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "billing",
+                "plans"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('3 plans', () => { pm.response.to.have.status(200); pm.expect(pm.response.json().plans).to.have.lengthOf(3); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Billing summary (owner/admin)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "description": "plan, subscription status, canManage, whether Stripe/webhooks are configured.",
+            "url": {
+              "raw": "{{baseUrl}}/billing",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "billing"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 with configured flag', () => { pm.response.to.have.status(200); pm.expect(pm.response.json()).to.have.property('configured'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Invoice history",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "description": "",
+            "url": {
+              "raw": "{{baseUrl}}/billing/invoices",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "billing",
+                "invoices"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 and array', () => { pm.response.to.have.status(200); pm.expect(pm.response.json().data).to.be.an('array'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Start checkout (owner)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "description": "Returns { url }: open it in a browser to pay with test card 4242 4242 4242 4242. 409 ALREADY_SUBSCRIBED if the org already has a plan.",
+            "url": {
+              "raw": "{{baseUrl}}/billing/checkout",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "billing",
+                "checkout"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"plan\": \"pro\",\n  \"interval\": \"month\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('201 with a Stripe Checkout URL (or 503 if Stripe is not configured)', () => { pm.expect([201,503,409]).to.include(pm.response.code); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Checkout - invalid plan (422)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "description": "",
+            "url": {
+              "raw": "{{baseUrl}}/billing/checkout",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "billing",
+                "checkout"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"plan\": \"free\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('422', () => pm.response.to.have.status(422));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Change plan (upgrade / downgrade / to free)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "description": "Upgrades and paid-to-paid changes are prorated and immediate. plan=free schedules cancellation at period end.",
+            "url": {
+              "raw": "{{baseUrl}}/billing/change-plan",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "billing",
+                "change-plan"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"plan\": \"enterprise\",\n  \"interval\": \"month\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Resume a scheduled cancellation",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "description": "",
+            "url": {
+              "raw": "{{baseUrl}}/billing/resume",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "billing",
+                "resume"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Open customer portal",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "description": "Returns { url } to Stripe's hosted page for payment method and invoices.",
+            "url": {
+              "raw": "{{baseUrl}}/billing/portal",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "billing",
+                "portal"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Sync from Stripe",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "description": "Pulls subscription + invoices from Stripe (use when webhooks aren't reaching you).",
+            "url": {
+              "raw": "{{baseUrl}}/billing/sync",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "billing",
+                "sync"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Webhook without a signature (400)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "description": "Proves the endpoint refuses unsigned requests. Real events come from Stripe / `stripe listen`.",
+            "url": {
+              "raw": "{{baseUrl}}/webhooks/stripe",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "webhooks",
+                "stripe"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"id\": \"evt_fake\",\n  \"type\": \"invoice.paid\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rejected: 400 INVALID_SIGNATURE (or 503 if no secret)', () => { pm.expect([400,503]).to.include(pm.response.code); });"
                 ]
               }
             }
