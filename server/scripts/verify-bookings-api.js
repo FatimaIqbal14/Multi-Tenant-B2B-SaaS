@@ -133,7 +133,7 @@ await check('PATCH: partial update, same body twice = same result, rules enforce
   const r1 = await call(owner, 'PATCH', `/bookings/${created.id}`, { body });
   const r2 = await call(owner, 'PATCH', `/bookings/${created.id}`, { body });
   assert.equal(r1.status, 200);
-  assert.deepEqual({ ...r1.json, updatedAt: 0 }, { ...r2.json, updatedAt: 0 });
+  assert.deepEqual({ ...r1.json, updatedAt: 0, version: 0 }, { ...r2.json, updatedAt: 0, version: 0 });   // version legitimately increments
   assert.equal((await call(owner, 'PATCH', `/bookings/${created.id}`, { body: {} })).status, 422);
   const early = await call(owner, 'PATCH', `/bookings/${created.id}`, { body: { endsAt: '2027-03-01T08:00:00.000Z' } });
   assert.equal(early.status, 422);                       // checked against the stored startsAt

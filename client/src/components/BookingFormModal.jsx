@@ -29,7 +29,7 @@ function initialValues(booking, defaults) {
 const FIELD_MAP = { startsAt: 'startTime', endsAt: 'endTime' };
 
 /** Create (no `booking`) or edit (`booking`) dialog. */
-export default function BookingFormModal({ booking, defaults, onClose, onSaved }) {
+export default function BookingFormModal({ booking, defaults, onClose, onSaved, onConflict }) {
   const editing = Boolean(booking);
   const toast = useToast();
   const form = useForm(bookingFormSchema, initialValues(booking, defaults));
@@ -46,7 +46,10 @@ export default function BookingFormModal({ booking, defaults, onClose, onSaved }
       title: data.title, clientName: data.clientName, clientEmail: data.clientEmail || null,
       startsAt: combine(data.date, data.startTime).toISOString(),
       endsAt: combine(data.date, data.endTime).toISOString(),
-      status: data.status, notes: data.notes,
+      status: data.status,
+      // Editing sends the version we loaded (the server rejects the save if someone else changed it meanwhile).
+      // Notes are edited live in the booking view, so they are only part of the create form.
+      ...(editing ? { expectedVersion: booking.version } : { notes: data.notes }),
     };
     const signature = JSON.stringify(payload);
     if (keyRef.current.signature !== signature) keyRef.current = { key: crypto.randomUUID(), signature };
@@ -61,6 +64,7 @@ export default function BookingFormModal({ booking, defaults, onClose, onSaved }
       onSaved(saved);
     } catch (e) {
       if (!(e instanceof ApiError)) return;
+      if (e.code === 'EDIT_CONFLICT') { toast.fromError(e); onConflict?.(); return; }   // someone else saved first: show their version
       const mapped = Object.fromEntries(Object.entries(e.fields).map(([k, v]) => [FIELD_MAP[k] ?? k, v]));
       form.setServerErrors(mapped);
       if (e.isTransient) toast.fromError(e, () => submit({ preventDefault() {} }));
@@ -99,7 +103,11 @@ export default function BookingFormModal({ booking, defaults, onClose, onSaved }
         <Field label="Status" as="select" {...form.bind('status')}>
           {STATUSES.map((s) => <option key={s} value={s}>{s[0].toUpperCase() + s.slice(1)}</option>)}
         </Field>
-        <Field label="Notes (optional)" as="textarea" rows={4} placeholder="Anything the team should know" {...form.bind('notes')} />
+        {editing ? (
+          <p className="rounded-lg bg-mist p-3 text-sm text-ink/70">Notes are edited live, together with your team, in the booking view.</p>
+        ) : (
+          <Field label="Notes (optional)" as="textarea" rows={4} placeholder="Anything the team should know" {...form.bind('notes')} />
+        )}
       </form>
     </Modal>
   );

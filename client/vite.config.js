@@ -10,7 +10,10 @@ export default defineConfig({
     port: 5173,
     host: true,
     allowedHosts: true,                       // lets acme.localhost:5173 style subdomains work
-    proxy: { '/api': { target, changeOrigin: false } },
+    proxy: {
+      '/api': { target, changeOrigin: false },
+      '/ws': { target, ws: true, changeOrigin: false },   // live notes (WebSocket upgrade)
+    },
     watch: process.env.VITE_USE_POLLING ? { usePolling: true } : undefined, // needed on Docker + Windows
   },
 });

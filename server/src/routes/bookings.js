@@ -5,6 +5,7 @@ import { validate } from '../middleware/validate.js';
 import { requireAuth } from '../middleware/auth.js';
 import { createBookingSchema, updateBookingSchema, listQuerySchema, checkTimes } from '../lib/bookingSchemas.js';
 import { runIdempotent, readIdempotencyKey } from '../lib/idempotency.js';
+import { dropRoom, replaceNotes } from '../realtime/rooms.js';
 
 const router = asyncRouter();
 router.use(requireAuth);
@@ -15,7 +16,7 @@ const COLUMN = {
   startsAt: 'starts_at', endsAt: 'ends_at', status: 'status', notes: 'notes',
 };
 const SELECT = `
-  SELECT b.id, b.title, b.client_name, b.client_email, b.starts_at, b.ends_at, b.status, b.notes,
+  SELECT b.id, b.title, b.client_name, b.client_email, b.starts_at, b.ends_at, b.status, b.notes, b.version,
          b.created_at, b.updated_at, b.created_by, u.name AS created_by_name
     FROM bookings b
     JOIN users u ON u.id = b.created_by AND u.tenant_id = b.tenant_id`;
@@ -29,6 +30,7 @@ const toBooking = (r) => ({
   endsAt: r.ends_at.toISOString(),
   status: r.status,
   notes: r.notes,
+  version: r.version,
   createdAt: r.created_at.toISOString(),
   updatedAt: r.updated_at.toISOString(),
   createdBy: { id: r.created_by, name: r.created_by_name },
@@ -112,18 +114,28 @@ router.get('/:id', requireUuid, async (req, res) => {
 
 // ----------------------------------------------------------------- patch
 // PATCH is idempotent by nature: sending the same body twice leaves the same final state.
+// Optimistic concurrency: send `expectedVersion` (from your last GET). If someone else saved in between,
+// you get 409 EDIT_CONFLICT instead of silently overwriting their work.
+// Note: live notes are edited through the WebSocket (CRDT), which merges concurrent typing without conflicts.
 router.patch('/:id', requireUuid, validate(updateBookingSchema), async (req, res) => {
-  const booking = await withTenant(req.auth.tenantId, async (db) => {
+  const { expectedVersion, ...changes } = req.body;
+  const { tenantId } = req.auth;
+
+  const booking = await withTenant(tenantId, async (db) => {
     const { rows: [current] } = await db.query('SELECT * FROM bookings WHERE id = $1 FOR UPDATE', [req.params.id]);
     if (!current) throw new HttpError(404, 'Booking not found.');
     assertCanModify(req.auth, current);
 
-    const issue = checkTimes(req.body.startsAt ?? current.starts_at.toISOString(), req.body.endsAt ?? current.ends_at.toISOString());
+    if (expectedVersion !== undefined && expectedVersion !== current.version) {
+      throw new HttpError(409, 'Someone else changed this booking while you were editing. Your changes were not saved.', undefined, 'EDIT_CONFLICT');
+    }
+
+    const issue = checkTimes(changes.startsAt ?? current.starts_at.toISOString(), changes.endsAt ?? current.ends_at.toISOString());
     if (issue) throw new HttpError(422, 'Please fix the highlighted fields.', { endsAt: issue });
 
-    const sets = [];
+    const sets = ['version = version + 1'];
     const params = [];
-    for (const [field, value] of Object.entries(req.body)) {   // keys are limited to the strict schema
+    for (const [field, value] of Object.entries(changes)) {      // keys are limited to the strict schema
       params.push(value);
       sets.push(`${COLUMN[field]} = $${params.length}`);
     }
@@ -131,6 +143,8 @@ router.patch('/:id', requireUuid, validate(updateBookingSchema), async (req, res
     await db.query(`UPDATE bookings SET ${sets.join(', ')} WHERE id = $${params.length}`, params);
     return fetchOne(db, req.params.id);
   });
+
+  if ('notes' in changes) await replaceNotes(tenantId, req.params.id, changes.notes);   // keep the live CRDT document in sync
   res.json(booking);
 });
 
@@ -142,6 +156,7 @@ router.delete('/:id', requireUuid, async (req, res) => {
     assertCanModify(req.auth, current);
     await db.query('DELETE FROM bookings WHERE id = $1', [req.params.id]);
   });
+  dropRoom(req.auth.tenantId, req.params.id);                    // disconnect anyone editing its notes (close code 4404)
   res.status(204).end();
 });
 

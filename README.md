@@ -2,7 +2,7 @@
 
 A multi-tenant booking platform where every organization gets its own private calendar, enforced **by the database itself** with PostgreSQL Row-Level Security.
 
-> **Status: Week 3 of the internship track: Payments, Webhooks & Pricing UI ✅** (Week 1: Architecture & Multi-Tenant Schema ✅ · Week 2: Booking APIs & Calendar UI ✅)
+> **Status: Week 4 of the internship track: Real-Time Collaboration & Presence ✅** (Week 1: Architecture & Multi-Tenant Schema ✅ · Week 2: Booking APIs & Calendar UI ✅ · Week 3: Payments, Webhooks & Pricing UI ✅)
 
 | Layer | Technology |
 |---|---|
@@ -10,6 +10,7 @@ A multi-tenant booking platform where every organization gets its own private ca
 | Backend | Node.js 20, Express 4, Zod, JWT (httpOnly cookie), bcrypt |
 | Database | PostgreSQL 16 with Row-Level Security |
 | Payments | Stripe (Checkout, Billing, Customer Portal, Webhooks) |
+| Real-time | WebSockets (`ws`) + Yjs CRDT + awareness (presence) |
 | Infrastructure | Docker Compose |
 
 ---
@@ -18,6 +19,7 @@ A multi-tenant booking platform where every organization gets its own private ca
 1. [Week 1 deliverables](#week-1-deliverables)
    - [Week 2 deliverables](#week-2-deliverables)
    - [Week 3 deliverables](#week-3-deliverables)
+   - [Week 4 deliverables](#week-4-deliverables)
 2. [Quick start (Docker, one command)](#quick-start-docker-one-command)
 3. [Running without Docker (installing PostgreSQL)](#running-without-docker)
 4. [Architecture & tenant isolation](#architecture--tenant-isolation)
@@ -27,13 +29,14 @@ A multi-tenant booking platform where every organization gets its own private ca
 8. [Booking APIs (Week 2)](#booking-apis-week-2): [idempotency](#idempotency-how-retries-never-double-book) · [error schema](#error-response-schema) · [reference](#api-reference) · [Postman](#postman--insomnia-collection)
 9. [Booking calendar UI (Week 2)](#booking-calendar-ui-week-2)
 10. [Payments, webhooks and billing UI (Week 3)](#payments-webhooks-and-billing-ui-week-3): [Stripe setup](#stripe-setup-10-minutes) · [webhooks](#webhook-reliability) · [UI](#billing-ui)
-11. [Testing](#testing)
-12. [Environment variables](#environment-variables)
-13. [Seed data](#seed-data)
-14. [Project structure](#project-structure)
-15. [Design decisions](#design-decisions)
-16. [Troubleshooting](#troubleshooting)
-17. [Roadmap](#roadmap)
+11. [Real-time collaborative notes (Week 4)](#real-time-collaborative-notes-week-4): [try it](#try-it-in-two-browsers) · [conflicts](#how-conflicts-are-handled) · [security](#security) · [saving](#saving-and-persistence) · [offline](#reconnection-and-offline-handling)
+12. [Testing](#testing)
+13. [Environment variables](#environment-variables)
+14. [Seed data](#seed-data)
+15. [Project structure](#project-structure)
+16. [Design decisions](#design-decisions)
+17. [Troubleshooting](#troubleshooting)
+18. [Roadmap](#roadmap)
 
 ---
 
@@ -80,7 +83,19 @@ New in Week 2 on top of the brief: role-based edit/delete rules, per-request ids
 | Plan upgrade / downgrade UI | ✅ | confirm dialog with proration explanation; downgrade to Free = cancel at period end |
 | Webhook-driven state changes in the UI | ✅ | `lib/useBilling.js` polling, post-checkout confirmation, payment-failed banner, live sidebar badge |
 
-Also new: `npm run stripe:setup` (creates products and prices in your own Stripe test account), a self-healing **sync** fallback for when webhooks can't reach a laptop, and 27 billing tests plus 4 billing UI tests.
+### Week 4 deliverables
+
+| Requirement | Status | Where |
+|---|---|---|
+| Real-time multiplayer presence for booking notes (WebSockets) | ✅ | `server/src/realtime/` (`ws` server), `client/src/lib/useCollabNotes.js` |
+| Collaborative notes UI: live typing indicators, presence avatars, auto-save status | ✅ | `client/src/components/CollaborativeNotes.jsx`, `PresenceAvatars.jsx` |
+| Conflict handling (CRDT, the advanced option) | ✅ | Yjs for notes; optimistic locking (`version` / `expectedVersion`, `409 EDIT_CONFLICT`) for the other fields |
+| Automatic reconnection and offline banners | ✅ | provider auto-reconnect with backoff, `ConnectionBanner.jsx`, in-panel banner, unsaved-work guards |
+| Automated tests for multi-user broadcasting and state sync | ✅ | `server/scripts/verify-realtime.js` (15 checks over real WebSockets), `client/tests/notes.test.jsx`, `ytextBinding.test.js`, `provider.test.js`, `conflict.test.jsx` |
+
+Also new: server-stamped presence identities (spoof-proof), origin and session checks on the WebSocket, a `saved` confirmation protocol that drives the *Saving… / All changes saved* label, and cleanup when a booking is deleted.
+
+Also new in Week 3: `npm run stripe:setup` (creates products and prices in your own Stripe test account), a self-healing **sync** fallback for when webhooks can't reach a laptop, and 27 billing tests plus 4 billing UI tests.
 
 Beyond the brief (Week 1): a runnable **isolation test suite** (`npm run test:isolation`) that attacks the database as a tenant and proves it holds.
 
@@ -195,6 +210,7 @@ erDiagram
     TENANTS ||--o{ BOOKINGS : "owns"
     TENANTS ||--o{ PASSWORD_RESET_TOKENS : "scopes"
     TENANTS ||--o{ IDEMPOTENCY_KEYS : "scopes"
+    BOOKINGS ||--o| BOOKING_NOTE_DOCS : "live notes"
     TENANTS ||--o| SUBSCRIPTIONS : "has one"
     TENANTS ||--o{ INVOICES : "billed"
     ROLES ||--o{ USERS : "assigned to"
@@ -238,7 +254,14 @@ erDiagram
         timestamptz starts_at
         timestamptz ends_at "CHECK ends_at gt starts_at"
         text status "pending | confirmed | cancelled"
-        text notes
+        text notes "plain-text snapshot of the live document"
+        integer version "optimistic concurrency, +1 per PATCH"
+    }
+    BOOKING_NOTE_DOCS {
+        uuid booking_id PK
+        uuid tenant_id FK "RLS"
+        bytea state "Yjs CRDT document"
+        timestamptz updated_at
     }
     SUBSCRIPTIONS {
         uuid tenant_id PK "RLS, one live subscription per tenant"
@@ -388,7 +411,7 @@ Every error, from every endpoint, has the same shape:
 | 403 | `FORBIDDEN` | Signed in but not allowed (e.g. a member editing someone else's booking) |
 | 404 | `NOT_FOUND` | Missing, **or belongs to another tenant** (deliberately indistinguishable) |
 | 402 | `CARD_ERROR` | Stripe declined a card |
-| 409 | `CONFLICT`, `ALREADY_SUBSCRIBED`, `NO_SUBSCRIPTION`, `NO_CUSTOMER` | Conflict with current state |
+| 409 | `CONFLICT`, `EDIT_CONFLICT`, `ALREADY_SUBSCRIBED`, `NO_SUBSCRIPTION`, `NO_CUSTOMER` | Conflict with current state (`EDIT_CONFLICT`: someone saved this booking first) |
 | 413 | `PAYLOAD_TOO_LARGE` | Body over 100 KB |
 | 422 | `VALIDATION_ERROR`, `IDEMPOTENCY_KEY_REUSED` | Valid JSON, invalid content |
 | 429 | `RATE_LIMITED` | Too many auth attempts |
@@ -434,7 +457,7 @@ Base URL `/api`.
 | GET | `/bookings` | cookie | List. Query: `from`, `to` (overlap window), `status`, `q` (title/client search), `page`, `limit` (max 200), `order`. Returns `{ data, meta: { total, page, limit, totalPages } }` |
 | POST | `/bookings` | cookie + `Idempotency-Key` | Create (201). Replays return the same body with `Idempotent-Replayed: true` |
 | GET | `/bookings/:id` | cookie | One booking, including `createdBy` |
-| PATCH | `/bookings/:id` | cookie | Partial update (200) |
+| PATCH | `/bookings/:id` | cookie | Partial update (200). Optional `expectedVersion`: `409 EDIT_CONFLICT` if the booking changed since you loaded it |
 | DELETE | `/bookings/:id` | cookie | Delete (204) |
 | GET | `/billing/plans` | cookie | Plan catalogue (prices in cents, features) |
 | GET | `/billing` | cookie, owner/admin | Plan, subscription status, `canManage`, whether Stripe/webhooks are configured |
@@ -445,6 +468,7 @@ Base URL `/api`.
 | POST | `/billing/portal` | owner | `{ url }` of Stripe's customer portal (payment method, invoices) |
 | POST | `/billing/sync` | owner/admin | Pull subscription + invoices from Stripe now |
 | POST | `/webhooks/stripe` | Stripe signature | Webhook endpoint (never uses the session cookie) |
+| WS | `/ws/notes/:bookingId` | session cookie | Live notes + presence for one booking (Yjs sync + awareness protocol, see Week 4) |
 
 Example create:
 
@@ -484,7 +508,7 @@ Signed-in screens live under `/app` with a sidebar (desktop) or top bar + bottom
 
 **Responsive:** the calendar switches from event chips to dots on phones, dialogs become bottom sheets, navigation moves to a bottom tab bar, and filters stack. Dialogs use the native `<dialog>` element (focus trap, Esc to close). Times display in the viewer's local timezone.
 
-Known limits (planned): bookings must start and end on the same day in the form, overlap detection between bookings is not enforced, and notes are plain text until the Week 4 real-time editor.
+Known limits (planned): bookings must start and end on the same day in the form, overlap detection between bookings is not enforced, and notes are plain text (edited live since Week 4, see below).
 
 ---
 
@@ -593,6 +617,88 @@ Outbound Stripe calls use `maxNetworkRetries: 2` and send an **idempotency key**
 
 ---
 
+## Real-time collaborative notes (Week 4)
+
+Open any booking and the **Notes** panel becomes a shared document: everyone in the organization who has that booking open edits the same text at the same time, sees who else is there, sees who is typing, and sees whether their work is saved.
+
+### Try it in two browsers
+
+1. Run the API and the client as usual (`npm run dev` in `server` and in `client`).
+2. In a normal window sign in as `owner@brightside.test`; in a **private/incognito window** (or another browser) sign in as `frontdesk@brightside.test`. Both use organization `brightside-dental` and password `Password123!`.
+3. In both windows open the same booking (Calendar or Bookings → click it) and type in **Notes**.
+4. Watch: text appears in the other window as you type; each window shows the other person's avatar; a *"Priya is typing…"* line appears and clears; the status reads *Saving…* then *All changes saved*.
+5. Try the network failure cases: in browser DevTools → **Network** → set **Offline** for one window, keep typing, then go back **Online**. Or stop the API with `Ctrl+C` and restart it. Both sides merge and nothing is lost.
+
+### Architecture
+
+```mermaid
+flowchart LR
+    subgraph Browser A
+      TA[textarea] <--> YA[Y.Text CRDT] <--> PA[WebsocketProvider]
+    end
+    subgraph Browser B
+      TB[textarea] <--> YB[Y.Text CRDT] <--> PB[WebsocketProvider]
+    end
+    PA <-- "ws://host/ws/notes/:bookingId<br/>(session cookie)" --> S
+    PB <-- "ws://host/ws/notes/:bookingId" --> S
+    subgraph API process
+      S[WebSocket server<br/>auth, origin, limits] --> R[Room per booking<br/>Y.Doc + Awareness]
+    end
+    R -- "debounced save<br/>(RLS-scoped transaction)" --> DB[(PostgreSQL<br/>booking_note_docs + bookings.notes)]
+```
+
+- **One room per booking**, held in memory while anybody is connected. The first person to join loads the saved CRDT state from PostgreSQL (or seeds it from the plain-text `bookings.notes`); the last person to leave triggers a final save and the room is freed.
+- **Two kinds of messages** share the socket (the standard `y-websocket` protocol): *sync* (document updates, always relayed to everyone) and *awareness* (ephemeral presence: who is here, who is typing; never stored).
+- A third custom message, **`saved`**, tells clients which state the database now holds (below).
+- The textarea is a plain `<textarea>`: each keystroke becomes a minimal delete/insert on the shared text, and remote edits are written into the box while **your caret is moved so it stays on the same character** (`transformIndex`).
+
+### How conflicts are handled
+
+Two different problems need two different tools:
+
+| What is being edited | Strategy | What a "conflict" looks like |
+|---|---|---|
+| **Notes** (many people, typing continuously) | **CRDT (Yjs).** Every character is an operation with a unique identity; operations from all users merge in any order and every client ends up with the identical text. | There are none. Two people typing in the same sentence at the same time both keep their words. Locking would make people wait; last-write-wins would silently destroy one person's typing. |
+| **Title, time, status, client** (a form, saved all at once) | **Optimistic concurrency.** Each booking has a `version`. The edit form sends `expectedVersion`; the server applies the change only if the version still matches, and bumps it. | `409 EDIT_CONFLICT`: *"Someone else changed this booking while you were editing. Your changes were not saved."* The form closes and the latest version is shown, so nobody's work is overwritten silently. |
+
+Notes changed through the REST API (`PATCH /bookings/:id` with `notes`) are pushed into the live document as an ordinary edit, so connected users see them instantly and nothing diverges.
+
+### Security
+
+| Concern | How it is handled |
+|---|---|
+| Who may connect | The **session cookie** is verified during the WebSocket upgrade (`401` otherwise); the user must still exist and be active |
+| Cross-site WebSocket hijacking | WebSockets are not covered by CORS, so the `Origin` header is checked (`403` unless it is the app origin or one of its subdomains; in development any host on the app's port, so Vite's "Network" URL works) |
+| Tenant isolation | The booking is looked up inside the tenant's RLS-scoped transaction. A booking of another organization simply doesn't exist for you: the socket is closed with `4404`. Saving also runs under RLS |
+| Fake identities | Clients can announce any name in presence data, so the server **overwrites** it with the identity proven by the session before relaying it (tested: an "Admin Impostor" claim never reaches other users) |
+| Abuse | 256 KB maximum message, notes clamped to 2,000 characters **on the server** (the same limit as the REST API; the clamp is itself a CRDT edit so everyone converges), at most 10 sockets per user |
+| Dead connections | Ping/pong every 30 s; silent connections are terminated and their presence removed |
+| Who may edit notes | Everyone in the organization (that is what "collaborative" means). Other booking fields keep the Week 2 rule: creator, admins and owner only |
+
+### Saving and persistence
+
+- Changes are saved **0.8 s after typing pauses** (never later than 4 s while someone keeps typing), in one transaction: the CRDT state into `booking_note_docs` and a plain-text copy into `bookings.notes`, so lists, search and the REST API keep working without knowing about Yjs.
+- After saving, the server broadcasts the **state vector** it stored. Each client compares it with its own latest operation, so the label is exact: **Saving…** until *my* last keystroke is stored, then **All changes saved**.
+- Existing plain-text notes are seeded into the CRDT with a fixed client id, which makes seeding **idempotent** (two servers, or a restart, can't double the text). The seed is persisted immediately.
+- Deleting a booking closes its room and disconnects editors with close code `4404`, which clients treat as "don't retry".
+
+### Reconnection and offline handling
+
+- The provider **reconnects automatically** with exponential backoff (up to 5 s). On reconnect both sides exchange what they are missing, and the CRDT merges offline edits with everything that happened meanwhile.
+- While disconnected the panel shows an amber banner (*"Live connection lost. Reconnecting automatically…"*, with **Retry now**), the status reads *Offline* / *Offline: changes pending*, and you can keep typing. A global strip appears whenever the browser itself is offline.
+- Unsynced work is protected: closing the tab shows the browser's warning, and closing or leaving the booking dialog asks for confirmation.
+- After three failed attempts the client asks the REST API *why* (a `401` sends you to sign in, a `404` means the booking is gone) and stops retrying on terminal close codes `4400–4499`.
+
+### Limits and honest notes
+
+- **Single API instance.** Rooms live in the memory of one server process. Scaling horizontally needs a shared bus (for example Redis pub/sub, or sticky routing per booking).
+- Presence shows **avatars and typing**, not remote cursors; notes are **plain text**, not rich text.
+- Offline edits live in memory only (no IndexedDB), hence the unsaved-work guards above.
+- A WebSocket authenticated at connect time is not dropped when the session later expires; it ends when it disconnects.
+- Behind a reverse proxy in production, forward the `Upgrade` and `Connection` headers for `/ws/` (Vite's dev proxy already does).
+
+---
+
 ## Testing
 
 ```bash
@@ -600,11 +706,14 @@ Outbound Stripe calls use `maxNetworkRetries: 2` and send an **idempotency key**
 npm run test:isolation   # 9 RLS checks, incl. idempotency_keys, subscriptions, invoices and the locked-down stripe_events
 npm run test:api         # 13 end-to-end checks: idempotency (replay, reuse, 8 concurrent), validation, RBAC, cross-tenant 404s
 npm run test:billing     # 27 checks: real webhook signatures, duplicates, 6 parallel deliveries, out-of-order, failure + redelivery, checkout, change-plan, portal, sync
-npm test                 # all three
+npm run test:realtime    # 15 checks over REAL WebSockets with real Yjs clients: auth/origin/tenant rules, two users syncing, simultaneous edits, spoof-proof presence, typing, saved confirmation, offline merge, auto-reconnect, size cap, REST<->live sync, optimistic locking, delete handling
+npm test                 # all four
 
 # from client/  (API running + database seeded)
-npm test                 # 6 UI tests in jsdom: real-API tests (login, calendar, list, detail, create, retry logic) and mocked-API billing tests (checkout return + webhook arrival, payment-failed banner, role gating, upgrade confirmation, checkout start)
+npm test                 # 30 tests in 6 files: caret/diff/CRDT unit tests, a two-user simulation of the notes UI (sync, presence, typing, save status, offline + reconnect), version-conflict form, provider wiring, billing UI, and real-API flows
 ```
+
+The real-time tests start the actual API + WebSocket server on a random port and connect real Yjs clients (several users and tabs), so broadcasting and state synchronisation are verified end to end. The notes UI tests replace the network with an in-memory hub that behaves like the server, which lets them script offline periods precisely.
 
 The billing tests run the API in-process with a **fake Stripe client** (no network, no keys needed) but use Stripe's **real** webhook signing and verification code. Calls to the real Stripe API happen only when you use the app with your test keys.
 
@@ -656,15 +765,16 @@ slotwise/
 ├── .env.example
 ├── server/
 │   ├── Dockerfile
-│   ├── scripts/                # verify-isolation.js, verify-bookings-api.js, verify-billing.js, stripe-setup.js
+│   ├── scripts/                # verify-isolation.js, verify-bookings-api.js, verify-billing.js, verify-realtime.js, stripe-setup.js
 │   └── src/
 │       ├── config/env.js       # Zod env validation
 │       ├── db/
-│       │   ├── migrations/     # 001_init, 002_rls, 003_idempotency_and_booking_rules, 004_billing
+│       │   ├── migrations/     # 001_init, 002_rls, 003_idempotency_and_booking_rules, 004_billing, 005_collab_notes
 │       │   ├── pool.js         # runtime pool + withTenant() + resolveTenant()
 │       │   ├── admin.js        # owner pool (migrate/seed only)
 │       │   ├── migrate.js      # tiny migration runner (+ creates app_user)
 │       │   └── seed.js
+│       ├── realtime/           # server.js (upgrade auth, sockets, heartbeat), rooms.js (Yjs rooms, persistence, awareness)
 │       ├── billing/            # plans.js, stripeClient.js, sync.js (subscription/invoice upserts), webhooks.js (event processor)
 │       ├── lib/                # schemas, bookingSchemas, idempotency, retry, HttpError, asyncRouter
 │       ├── middleware/         # auth, validate, errorHandler
@@ -673,10 +783,10 @@ slotwise/
 │       └── index.js
 └── client/
     ├── Dockerfile
-    ├── tests/                  # jsdom UI + retry tests
+    ├── tests/                  # unit + jsdom UI tests (notes, billing, conflict, provider, ytext binding)
     └── src/
-        ├── components/         # AppLayout, Modal, BookingFormModal, BookingDetailModal, BillingBits, States, Field, ...
-        ├── lib/                # api (retry), toast, dates, money, useApi, useBilling, validation, useForm, AuthContext, BookingsContext
+        ├── components/         # AppLayout, Modal, BookingFormModal, BookingDetailModal, BillingBits, CollaborativeNotes, PresenceAvatars, ConnectionBanner, States, Field, ...
+        ├── lib/                # api (retry), toast, dates, money, useApi, useBilling, useCollabNotes, ytextBinding, useOnline, validation, useForm, AuthContext, BookingsContext
         └── pages/              # Calendar, BookingsList, Billing, Plans, Onboarding, Login, Register, ForgotPassword, ResetPassword
 ```
 `docs/postman/` holds the API collection.
@@ -702,6 +812,11 @@ slotwise/
 - **Hosted Stripe Checkout and Customer Portal** instead of custom card forms: card data never touches our servers (smallest PCI scope) and SCA/3-D Secure is handled by Stripe.
 - **Plan is derived from the subscription**, one source of truth; the UI trusts our database and stays fast, while `sync` can always repair drift.
 - **Prices found by `lookup_key`**, so there are no price ids to copy between environments.
+- **A CRDT (Yjs) for notes, optimistic locking for the form.** Shared free text needs merging without conflicts; a structured form is better served by "reject if someone saved first". Using each where it fits avoids both lost edits and edit-locks.
+- **The server stamps identities.** Anything a client says about *who it is* is untrusted, so presence data is overwritten with what the session proves.
+- **Saving is confirmed with state vectors, not timers.** The "All changes saved" label is true: it appears only after the server reports it stored the client's last operation.
+- **Plain text mirrored next to the CRDT.** `bookings.notes` stays a normal column, so search, lists, exports and the REST API need no CRDT knowledge, and the CRDT can be rebuilt from it.
+- **Reuse the battle-tested protocol** (`y-websocket` message format) with a hand-written, small, authenticated server, instead of the library's unauthenticated demo server.
 - **Zod on both sides** gives instant UX feedback while the server stays the source of truth.
 
 ---
@@ -721,6 +836,10 @@ slotwise/
 | `The Pro monthly price doesn't exist in Stripe yet` | Run `npm run stripe:setup` once |
 | Paid, but the plan stays Free | Make sure `stripe listen` is running and `STRIPE_WEBHOOK_SECRET` is set (restart the API). Or press **Refresh from Stripe** |
 | Webhook returns `400 INVALID_SIGNATURE` | The `whsec_` in `.env` doesn't match the running `stripe listen`. Copy the one it printed, then restart |
+| Notes say *Connecting…* forever | The API isn't running, or the `/ws` proxy isn't active: restart `npm run dev` in `client`. Check the API log for `[notes]` lines |
+| WebSocket `403` in the browser console | The page's origin doesn't match `CLIENT_ORIGIN` in `.env` (production), or you opened it on a different port |
+| WebSocket `401` | Your session expired; sign in again |
+| Notes box is empty after switching bookings | Each booking has its own document; the box fills as soon as it says *All changes saved* |
 | Calendar looks empty | Seed bookings are dated relative to the day you seeded. Run `npm run seed:reset`, or create some |
 
 ---
@@ -730,4 +849,5 @@ slotwise/
 - [x] **Week 1:** Architecture, multi-tenant schema, RLS, auth UI
 - [x] **Week 2:** Idempotent booking APIs, error schema, Postman collection, calendar/list UI, toasts and retry
 - [x] **Week 3:** Stripe subscriptions, pricing page, checkout, billing history, signed and idempotent webhooks with retries
-- [ ] **Week 4:** Real-time collaborative notes (Yjs CRDT + presence), Redis tenant-config cache, zero-downtime migrations, deployment
+- [x] **Week 4:** Real-time collaborative notes (WebSockets + Yjs CRDT), presence and typing indicators, auto-save status, optimistic concurrency, reconnection and offline handling, multi-user tests
+- [ ] **Remaining from the overall project brief:** Redis cache for tenant configuration (with invalidation), a documented zero-downtime migration procedure, and cloud deployment

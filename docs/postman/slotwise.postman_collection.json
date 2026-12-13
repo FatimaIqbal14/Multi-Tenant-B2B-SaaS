@@ -1,6 +1,6 @@
 {
   "info": {
-    "name": "Slotwise API (Weeks 2-3)",
+    "name": "Slotwise API (Weeks 2-4)",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
     "description": "Run the folders top to bottom.\n\n1. Auth / Login (Postman stores the session cookie automatically).\n2. Bookings: create -> replay (same Idempotency-Key) -> key reuse -> get -> patch -> delete.\n\nThe `idempotencyKey` variable is generated once and reused on purpose, so the replay request proves idempotency. The last request clears it.\n\nInsomnia: File > Import > this JSON file."
   },
@@ -500,6 +500,49 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('200 and updated', () => { pm.response.to.have.status(200); pm.expect(pm.response.json().status).to.eql('pending'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Update with a STALE expectedVersion (409 EDIT_CONFLICT)",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/bookings/{{bookingId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bookings",
+                "{{bookingId}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Edited from an old copy\",\n  \"expectedVersion\": 1\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Optimistic concurrency. Run it after 'Update booking (PATCH)' (which bumps the version): expectedVersion 1 is now stale, so the server refuses instead of overwriting. Live notes use the WebSocket /ws/notes/:bookingId instead (Yjs CRDT), which merges concurrent edits without conflicts."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('409 EDIT_CONFLICT', () => { pm.response.to.have.status(409); pm.expect(pm.response.json().error.code).to.eql('EDIT_CONFLICT'); });"
                 ]
               }
             }

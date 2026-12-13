@@ -24,7 +24,7 @@ const schema = z.object({
   JWT_EXPIRES_IN: z.string().default('7d'),
 
   // Stripe (Week 3). Optional so the rest of the app still runs without billing configured.
-  STRIPE_SECRET_KEY: optional(z.string().regex(/^(sk|rk|rkcs)_(test|live)_\w+$/, 'must look like sk_test_... or rkcs_test_...')),
+  STRIPE_SECRET_KEY: optional(z.string().regex(/^(sk|rk|rkcs)_(test|live)_\w+$/, 'must look like sk_test_... or rkcs_test_... (Stripe Dashboard > Developers > API keys, or `stripe sandbox create`)')),
   STRIPE_WEBHOOK_SECRET: optional(z.string().regex(/^whsec_\w+$/, 'must look like whsec_... (printed by `stripe listen`)')),
   STRIPE_PORTAL_CONFIGURATION_ID: optional(z.string().regex(/^bpc_\w+$/, 'must look like bpc_... (printed by `npm run stripe:setup`)')),
 });

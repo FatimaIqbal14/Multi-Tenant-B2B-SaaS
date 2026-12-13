@@ -23,7 +23,7 @@ await check('runtime role is not a superuser and cannot bypass RLS', async () =>
 });
 
 await check('no tenant context => zero rows in every table', async () => {
-  for (const t of ['tenants', 'roles', 'users', 'bookings', 'password_reset_tokens', 'idempotency_keys', 'subscriptions', 'invoices']) {
+  for (const t of ['tenants', 'roles', 'users', 'bookings', 'password_reset_tokens', 'idempotency_keys', 'subscriptions', 'invoices', 'booking_note_docs']) {
     const { rows } = await pool.query(`SELECT count(*)::int AS n FROM ${t}`);
     assert.equal(rows[0].n, 0, `${t} leaked ${rows[0].n} rows`);
   }

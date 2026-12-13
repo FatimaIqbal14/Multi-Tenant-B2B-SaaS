@@ -15,3 +15,11 @@ globalThis.fetch = async (url, opts = {}) => {
 globalThis.__resetCookie = () => { cookie = ''; };
 HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
 HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); };
+
+// The booking detail view opens a live-notes WebSocket. UI tests don't have one: use a socket that just never connects.
+class MockWebSocket {
+  constructor() { this.readyState = 0; this.binaryType = 'blob'; setTimeout(() => this.onclose?.({ code: 1006 }), 30); }
+  send() {}
+  close() { this.onclose = null; }
+}
+globalThis.WebSocket = MockWebSocket;

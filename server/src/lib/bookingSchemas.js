@@ -41,8 +41,10 @@ export const createBookingSchema = z.object({
   notes: fields.notes.default(''),
 }).strict().superRefine(timeRule);
 
-export const updateBookingSchema = z.object(fields).partial().strict()
-  .refine((d) => Object.keys(d).length > 0, { message: 'Provide at least one field to update' })
+// `expectedVersion` = optimistic concurrency: "apply my change only if nobody changed the booking since I loaded it".
+export const updateBookingSchema = z.object(fields).partial()
+  .extend({ expectedVersion: z.number().int().min(1).optional() }).strict()
+  .refine((d) => Object.keys(d).some((k) => k !== 'expectedVersion'), { message: 'Provide at least one field to update' })
   .superRefine((d, ctx) => {
     if (d.startsAt && d.endsAt) timeRule(d, ctx);  // when only one is sent, the route checks it against the stored value
   });

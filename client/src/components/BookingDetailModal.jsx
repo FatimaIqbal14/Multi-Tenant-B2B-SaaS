@@ -1,7 +1,9 @@
-import { useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import Modal from './Modal.jsx';
 import StatusPill from './StatusPill.jsx';
 import { ErrorState } from './States.jsx';
+import CollaborativeNotes from './CollaborativeNotes.jsx';
+import { colorFor } from '../lib/colors.js';
 import { api } from '../lib/api.js';
 import { useApi } from '../lib/useApi.js';
 import { useAuth } from '../lib/AuthContext.jsx';
@@ -23,6 +25,10 @@ export default function BookingDetailModal({ id, onClose, onEdit, onDeleted, ver
   const [busy, setBusy] = useState(false);
 
   const me = session.user;
+  const presenceIdentity = useMemo(() => ({ id: me.id, name: me.name, color: colorFor(me.id) }), [me.id, me.name]);
+  const unsynced = useRef(false);
+  // Notes typed while offline live only on this screen: ask before throwing them away.
+  const canClose = () => !unsynced.current || window.confirm('You’re offline and your latest notes haven’t synced yet. Leave anyway and lose them?');
   const canModify = booking && (me.role === 'owner' || me.role === 'admin' || booking.createdBy.id === me.id);
 
   async function remove() {
@@ -50,13 +56,13 @@ export default function BookingDetailModal({ id, onClose, onEdit, onDeleted, ver
     ) : (
       <div className="flex gap-3">
         <button className="w-1/3 rounded-lg border border-danger/40 bg-white px-4 py-3 text-[15px] font-semibold text-danger hover:bg-danger/5" onClick={() => setConfirming(true)}>Delete</button>
-        <button className="btn" onClick={() => onEdit(booking)}>Edit booking</button>
+        <button className="btn" onClick={() => canClose() && onEdit(booking)}>Edit booking</button>
       </div>
     );
   }
 
   return (
-    <Modal title={booking?.title ?? 'Booking'} onClose={onClose} footer={footer}>
+    <Modal title={booking?.title ?? 'Booking'} onClose={onClose} footer={footer} canClose={canClose}>
       {loading && !booking && <div className="h-40 rounded-lg bg-mist motion-safe:animate-pulse" aria-busy="true" />}
       {error && !booking && <ErrorState error={error} onRetry={reload} />}
       {booking && (
@@ -71,11 +77,11 @@ export default function BookingDetailModal({ id, onClose, onEdit, onDeleted, ver
               {booking.clientName}
               {booking.clientEmail && <a className="link block" href={`mailto:${booking.clientEmail}`}>{booking.clientEmail}</a>}
             </Row>
-            <Row label="Notes">{booking.notes ? <span className="whitespace-pre-wrap">{booking.notes}</span> : <span className="text-ink/50">No notes</span>}</Row>
             <Row label="Created by">{booking.createdBy.name}</Row>
             <Row label="Last updated">{fmtDate(booking.updatedAt, { month: 'short', day: 'numeric', year: 'numeric' })}</Row>
           </dl>
-          {!canModify && <p className="mt-3 rounded-lg bg-mist p-3 text-sm text-ink/70">Only {booking.createdBy.name} or an admin can edit this booking.</p>}
+          <CollaborativeNotes bookingId={booking.id} me={presenceIdentity} onUnsyncedChange={(v) => { unsynced.current = v; }} />
+          {!canModify && <p className="mt-3 rounded-lg bg-mist p-3 text-sm text-ink/70">Only {booking.createdBy.name} or an admin can edit this booking’s details. Notes are shared with everyone.</p>}
         </>
       )}
     </Modal>

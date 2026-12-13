@@ -3,6 +3,7 @@ import { Link, NavLink, Outlet, useNavigate, useSearchParams } from 'react-route
 import { Brand } from './AuthLayout.jsx';
 import BookingFormModal from './BookingFormModal.jsx';
 import BookingDetailModal from './BookingDetailModal.jsx';
+import ConnectionBanner from './ConnectionBanner.jsx';
 import { BookingsContext } from '../lib/BookingsContext.jsx';
 import { useAuth } from '../lib/AuthContext.jsx';
 import { planLabel, shortDate } from './BillingBits.jsx';
@@ -99,6 +100,7 @@ export default function AppLayout() {
             </div>
           </header>
 
+          <ConnectionBanner />
           {canSeeBilling && tenant.subscriptionStatus === 'past_due' && (
             <div role="alert" className="flex flex-wrap items-center justify-between gap-2 bg-danger px-4 py-2.5 text-sm text-white sm:px-8">
               <span><strong>Your last payment failed.</strong> Update your payment method to keep your {planLabel(tenant.plan)} plan.</span>
@@ -140,6 +142,7 @@ export default function AppLayout() {
           booking={form.booking} defaults={form.defaults}
           onClose={() => setForm(null)}
           onSaved={(saved) => { setForm(null); refresh(); if (form.booking) openDetail(saved.id); }}
+          onConflict={() => { setForm(null); refresh(); }}
         />
       )}
     </BookingsContext.Provider>
