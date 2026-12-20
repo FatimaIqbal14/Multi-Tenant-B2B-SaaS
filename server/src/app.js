@@ -8,6 +8,8 @@ import authRoutes from './routes/auth.js';
 import tenantRoutes from './routes/tenants.js';
 import bookingRoutes from './routes/bookings.js';
 import billingRoutes from './routes/billing.js';
+import settingsRoutes from './routes/settings.js';
+import { cacheStatus } from './cache/redis.js';
 import { stripeWebhook } from './routes/webhooks.js';
 import { notFound, errorHandler } from './middleware/errorHandler.js';
 import { pool } from './db/pool.js';
@@ -36,17 +38,21 @@ app.post('/api/webhooks/stripe', ...stripeWebhook);
 app.use(express.json({ limit: '100kb' }));
 app.use(cookieParser());
 
+// Health = can we serve requests? PostgreSQL is required; Redis is an optimisation, so a Redis outage reports
+// "degraded" but still answers 200 (a load balancer must not pull a working API out of rotation because the cache is down).
 app.get('/api/health', async (_req, res) => {
+  const cache = cacheStatus();
   try {
     await pool.query('SELECT 1');
-    res.json({ status: 'ok' });
+    res.json({ status: cache === 'down' ? 'degraded' : 'ok', database: 'up', cache });
   } catch {
-    res.status(503).json({ status: 'database unreachable' });
+    res.status(503).json({ status: 'database unreachable', database: 'down', cache });
   }
 });
 app.use('/api/auth', authRoutes);
 app.use('/api/tenants', tenantRoutes);
 app.use('/api/bookings', bookingRoutes);
 app.use('/api/billing', billingRoutes);
+app.use('/api/settings', settingsRoutes);
 app.use(notFound);
 app.use(errorHandler);

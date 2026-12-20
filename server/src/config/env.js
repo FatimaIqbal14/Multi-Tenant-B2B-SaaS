@@ -23,6 +23,10 @@ const schema = z.object({
   JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 characters'),
   JWT_EXPIRES_IN: z.string().default('7d'),
 
+  // Redis cache (Week 5). Optional: without REDIS_URL the API runs exactly as before, reading settings from PostgreSQL.
+  REDIS_URL: optional(z.string().regex(/^rediss?:\/\//, 'must start with redis:// or rediss://')),
+  SETTINGS_CACHE_TTL_SECONDS: z.coerce.number().int().min(5).max(86400).default(300),
+
   // Stripe (Week 3). Optional so the rest of the app still runs without billing configured.
   STRIPE_SECRET_KEY: optional(z.string().regex(/^(sk|rk|rkcs)_(test|live)_\w+$/, 'must look like sk_test_... or rkcs_test_... (Stripe Dashboard > Developers > API keys, or `stripe sandbox create`)')),
   STRIPE_WEBHOOK_SECRET: optional(z.string().regex(/^whsec_\w+$/, 'must look like whsec_... (printed by `stripe listen`)')),

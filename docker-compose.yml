@@ -18,6 +18,20 @@ services:
       timeout: 3s
       retries: 20
 
+  # Week 5: cache. Capped at 64 MB and evicts least-recently-used keys, so it can never grow without bound.
+  # The API does NOT depend on it being healthy: if Redis is down the API serves from PostgreSQL (graceful degradation).
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
   server:
     build: ./server
     restart: unless-stopped
@@ -33,6 +47,8 @@ services:
       STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
       STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
       STRIPE_PORTAL_CONFIGURATION_ID: ${STRIPE_PORTAL_CONFIGURATION_ID:-}
+      REDIS_URL: ${REDIS_URL_DOCKER:-redis://redis:6379}
+      SETTINGS_CACHE_TTL_SECONDS: ${SETTINGS_CACHE_TTL_SECONDS:-300}
       APP_DB_PASSWORD: ${APP_DB_PASSWORD:?Set APP_DB_PASSWORD in .env}
       DATABASE_ADMIN_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
       DATABASE_URL: postgresql://app_user:${APP_DB_PASSWORD}@db:5432/${POSTGRES_DB}

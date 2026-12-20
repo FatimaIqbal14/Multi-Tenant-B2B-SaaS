@@ -12,10 +12,11 @@
     "setup": "npm run migrate && npm run seed",
     "test:isolation": "node scripts/verify-isolation.js",
     "test:api": "node scripts/verify-bookings-api.js",
-    "test": "npm run test:isolation && npm run test:api && npm run test:billing && npm run test:realtime",
+    "test": "npm run test:isolation && npm run test:api && npm run test:billing && npm run test:realtime && npm run test:cache",
     "stripe:setup": "node scripts/stripe-setup.js",
     "test:billing": "node scripts/verify-billing.js",
-    "test:realtime": "node scripts/verify-realtime.js"
+    "test:realtime": "node scripts/verify-realtime.js",
+    "test:cache": "node scripts/verify-cache.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
@@ -25,6 +26,7 @@
     "express": "^4.19.2",
     "express-rate-limit": "^7.4.0",
     "helmet": "^7.1.0",
+    "ioredis": "5.4.2",
     "jsonwebtoken": "^9.0.2",
     "lib0": "0.2.121",
     "pg": "^8.12.0",

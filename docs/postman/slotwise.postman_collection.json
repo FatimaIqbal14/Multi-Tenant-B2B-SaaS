@@ -1,8 +1,8 @@
 {
   "info": {
-    "name": "Slotwise API (Weeks 2-4)",
+    "name": "Slotwise API (Weeks 2-5)",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
-    "description": "Run the folders top to bottom.\n\n1. Auth / Login (Postman stores the session cookie automatically).\n2. Bookings: create -> replay (same Idempotency-Key) -> key reuse -> get -> patch -> delete.\n\nThe `idempotencyKey` variable is generated once and reused on purpose, so the replay request proves idempotency. The last request clears it.\n\nInsomnia: File > Import > this JSON file."
+    "description": "Run the folders top to bottom.\n\n1. Auth / Login (Postman stores the session cookie automatically).\n2. Bookings: create -> replay (same Idempotency-Key) -> key reuse -> get -> patch -> delete.\n\nThe `idempotencyKey` variable is generated once and reused on purpose, so the replay request proves idempotency. The last request clears it.\n\nInsomnia: File > Import > this JSON file.\n\nWeek 5 - Settings & Redis cache: log in as the owner, then run the \"Settings (Week 5)\" folder top to bottom. Look at the X-Cache response header: MISS -> HIT -> (save) -> INVALIDATED -> MISS. With Redis stopped the header reads BYPASS and everything still works."
   },
   "variable": [
     {
@@ -28,6 +28,10 @@
     {
       "key": "idempotencyKey",
       "value": ""
+    },
+    {
+      "key": "settingsVersion",
+      "value": "1"
     }
   ],
   "item": [
@@ -936,6 +940,210 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('rejected: 400 INVALID_SIGNATURE (or 503 if no secret)', () => { pm.expect([400,503]).to.include(pm.response.code); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Settings & cache (Week 5)",
+      "item": [
+        {
+          "name": "Get settings (watch X-Cache: MISS then HIT)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "description": "",
+            "url": {
+              "raw": "{{baseUrl}}/settings",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "settings"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 + cache header', () => { pm.response.to.have.status(200); pm.expect(['HIT','MISS','BYPASS','DISABLED']).to.include(pm.response.headers.get('X-Cache')); });",
+                  "pm.collectionVariables.set('settingsVersion', pm.response.json().version);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Save settings (owner/admin, optimistic lock)",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "description": "expectedVersion makes this a compare-and-swap: if someone else saved first you get 409 EDIT_CONFLICT. Remove it to save unconditionally.",
+            "url": {
+              "raw": "{{baseUrl}}/settings",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "settings"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"defaultDurationMinutes\": 45,\n  \"bufferMinutes\": 10,\n  \"expectedVersion\": \"{{settingsVersion}}\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('saved and cache invalidated', () => { pm.response.to.have.status(200); pm.expect(['INVALIDATED','INVALIDATION-DEFERRED','DISABLED']).to.include(pm.response.headers.get('X-Cache')); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Save settings - STALE version (409)",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "description": "",
+            "url": {
+              "raw": "{{baseUrl}}/settings",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "settings"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"bufferMinutes\": 5,\n  \"expectedVersion\": 1\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('409 EDIT_CONFLICT', () => { pm.response.to.have.status(409); pm.expect(pm.response.json().error.code).to.eql('EDIT_CONFLICT'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Save settings - invalid (422 with field errors)",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "description": "",
+            "url": {
+              "raw": "{{baseUrl}}/settings",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "settings"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"brandColor\": \"red\",\n  \"bufferMinutes\": -1\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('422 with fields', () => { pm.response.to.have.status(422); pm.expect(pm.response.json().error.fields).to.have.property('brandColor'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Cache status (owner/admin)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "description": "",
+            "url": {
+              "raw": "{{baseUrl}}/settings/cache-status",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "settings",
+                "cache-status"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('reports redis state', () => { pm.response.to.have.status(200); pm.expect(['up','down','disabled']).to.include(pm.response.json().redis); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refresh from database (purge this tenant's cache)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "description": "",
+            "url": {
+              "raw": "{{baseUrl}}/settings/cache/purge",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "settings",
+                "cache",
+                "purge"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200', () => pm.response.to.have.status(200));"
                 ]
               }
             }

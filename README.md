@@ -2,7 +2,7 @@
 
 A multi-tenant booking platform where every organization gets its own private calendar, enforced **by the database itself** with PostgreSQL Row-Level Security.
 
-> **Status: Week 4 of the internship track: Real-Time Collaboration & Presence ✅** (Week 1: Architecture & Multi-Tenant Schema ✅ · Week 2: Booking APIs & Calendar UI ✅ · Week 3: Payments, Webhooks & Pricing UI ✅)
+> **Status: Week 5 of the internship track: Advanced Caching (Redis) & Settings UI ✅** (Week 1: Architecture & Multi-Tenant Schema ✅ · Week 2: Booking APIs & Calendar UI ✅ · Week 3: Payments, Webhooks & Pricing UI ✅ · Week 4: Real-Time Collaboration & Presence ✅)
 
 | Layer | Technology |
 |---|---|
@@ -11,6 +11,7 @@ A multi-tenant booking platform where every organization gets its own private ca
 | Database | PostgreSQL 16 with Row-Level Security |
 | Payments | Stripe (Checkout, Billing, Customer Portal, Webhooks) |
 | Real-time | WebSockets (`ws`) + Yjs CRDT + awareness (presence) |
+| Cache | Redis 7 (`ioredis`), cache-aside with invalidation and graceful degradation |
 | Infrastructure | Docker Compose |
 
 ---
@@ -20,6 +21,7 @@ A multi-tenant booking platform where every organization gets its own private ca
    - [Week 2 deliverables](#week-2-deliverables)
    - [Week 3 deliverables](#week-3-deliverables)
    - [Week 4 deliverables](#week-4-deliverables)
+   - [Week 5 deliverables](#week-5-deliverables)
 2. [Quick start (Docker, one command)](#quick-start-docker-one-command)
 3. [Running without Docker (installing PostgreSQL)](#running-without-docker)
 4. [Architecture & tenant isolation](#architecture--tenant-isolation)
@@ -30,13 +32,14 @@ A multi-tenant booking platform where every organization gets its own private ca
 9. [Booking calendar UI (Week 2)](#booking-calendar-ui-week-2)
 10. [Payments, webhooks and billing UI (Week 3)](#payments-webhooks-and-billing-ui-week-3): [Stripe setup](#stripe-setup-10-minutes) · [webhooks](#webhook-reliability) · [UI](#billing-ui)
 11. [Real-time collaborative notes (Week 4)](#real-time-collaborative-notes-week-4): [try it](#try-it-in-two-browsers) · [conflicts](#how-conflicts-are-handled) · [security](#security) · [saving](#saving-and-persistence) · [offline](#reconnection-and-offline-handling)
-12. [Testing](#testing)
-13. [Environment variables](#environment-variables)
-14. [Seed data](#seed-data)
-15. [Project structure](#project-structure)
-16. [Design decisions](#design-decisions)
-17. [Troubleshooting](#troubleshooting)
-18. [Roadmap](#roadmap)
+12. [Redis caching and the Settings page (Week 5)](#redis-caching-and-the-settings-page-week-5): [what I built](#what-i-built) · [try it](#try-it-cache-states-and-an-outage) · [how it works](#how-the-cache-works) · [degradation](#graceful-degradation) · [settings API](#settings-api) · [UI](#settings-page-ui) · [limits](#limits-and-honest-notes)
+13. [Testing](#testing)
+14. [Environment variables](#environment-variables)
+15. [Seed data](#seed-data)
+16. [Project structure](#project-structure)
+17. [Design decisions](#design-decisions)
+18. [Troubleshooting](#troubleshooting)
+19. [Roadmap](#roadmap)
 
 ---
 
@@ -82,6 +85,16 @@ New in Week 2 on top of the brief: role-based edit/delete rules, per-request ids
 | Billing history page (past invoices) | ✅ | `client/src/pages/BillingPage.jsx` |
 | Plan upgrade / downgrade UI | ✅ | confirm dialog with proration explanation; downgrade to Free = cancel at period end |
 | Webhook-driven state changes in the UI | ✅ | `lib/useBilling.js` polling, post-checkout confirmation, payment-failed banner, live sidebar badge |
+
+### Week 5 deliverables
+
+| Requirement | Status | Where |
+|---|---|---|
+| Integrate Redis using Docker and cache tenant-specific settings | ✅ | `docker-compose.yml` (`redis` service), `server/src/cache/redis.js`, `server/src/settings/service.js` |
+| Cache invalidation strategy + tests asserting cache coherency | ✅ | invalidate-after-commit, TTL backstop, race and outage guards; `server/scripts/verify-cache.js` (24 checks) |
+| Tenant admin settings page for the cached settings | ✅ | `client/src/pages/SettingsPage.jsx` (`/app/settings`, owners and admins) |
+| Visual indicators for save state and cache status | ✅ | `client/src/components/CacheIndicators.jsx`: save-state line, source badge, live Redis pill, cache panel |
+| Graceful degradation (database fallback) on backend **and** frontend | ✅ | backend: `cache/redis.js` + `settings/service.js`; frontend: `lib/useSettings.js` (3 layers) |
 
 ### Week 4 deliverables
 
@@ -699,6 +712,121 @@ Notes changed through the REST API (`PATCH /bookings/:id` with `notes`) are push
 
 ---
 
+## Redis caching and the Settings page (Week 5)
+
+### What I built
+
+Every organization now has **settings** (booking defaults, buffers, notice and advance limits, opening hours, time zone, brand colour, confirmation message, an online-booking switch). Owners and admins edit them on a new **Settings** page. Because every screen may need them, they are read far more often than they are written, so they are cached in **Redis**.
+
+- **Backend:** a cache-aside layer over PostgreSQL. Reads go Redis → (miss) PostgreSQL → fill Redis. Writes go PostgreSQL → *then* delete the Redis key.
+- **Invalidation + tests:** several layers (below), and `npm run test:cache` proves no stale value is ever served: after saves, under concurrency, during races, and across a Redis outage.
+- **Frontend:** a settings page with a live save-state line, a "where did this come from" badge, a live Redis status pill and a cache panel.
+- **Degradation:** if Redis is down, the API serves from PostgreSQL and says so; if the API is down, the page shows this browser's last copy and pauses editing. Nothing crashes in either case.
+
+### Try it: cache states and an outage
+
+```bash
+docker compose up --build          # now also starts Redis
+```
+
+1. Sign in as `owner@brightside.test` (org `brightside-dental`, password `Password123!`) and open **Settings**.
+2. Reload the page twice. The badge goes **Loaded from database · now cached** → **Loaded from cache · refreshes in 4m 59s**. (In the browser's Network tab the `X-Cache` header reads `MISS`, then `HIT`.)
+3. Change *Buffer between bookings*, watch **Unsaved changes** → **Saving…** → **Saved at 10:42 AM · Cache refreshed**. The cache panel now says *Not cached right now* until the next read.
+4. **Break Redis:** `docker compose stop redis`. Within ~10 s the pill turns amber (**Cache offline · using database**) and a notice appears. Reload: the page still loads (badge: *Loaded from database · cache unavailable*) and you can still save.
+5. `docker compose start redis`. The pill returns to **Cache online** on its own, with no API restart and no stale data.
+6. **Break the API:** stop the server container. A page you have visited before shows **Can't reach the server — showing the last copy saved in this browser**, with editing paused. Start the server and press *Try again now*.
+7. **Conflict:** open Settings in two windows, save a change in one, then save a *different field* in the other. You get *Someone else saved first*; their change is loaded **and** your edit is kept on top of it.
+
+Without Docker: install Redis (`brew install redis` / `sudo apt install redis-server`), start it, and set `REDIS_URL=redis://localhost:6379` in `.env`. Leave `REDIS_URL` blank to run with **no cache at all**; the app behaves exactly as in Week 4.
+
+### How the cache works
+
+```mermaid
+flowchart LR
+    C[Browser] -->|GET /api/settings| A[API]
+    A -->|1. GET key| R[(Redis)]
+    R -- hit --> A
+    R -. miss or down .-> A
+    A -->|2. SELECT ... RLS| P[(PostgreSQL)]
+    P --> A
+    A -->|3. SET key + TTL, best effort| R
+    A -->|response + meta + X-Cache| C
+```
+
+| Decision | Detail |
+|---|---|
+| **Pattern** | Cache-aside ([Redis caching patterns](https://redis.io/docs/latest/develop/use/patterns/)). PostgreSQL is always the source of truth; Redis only ever holds a copy. |
+| **Key** | `slotwise:v1:tenant:<tenant-uuid>:settings`. The tenant id comes from the **verified session**, never from the request, so one tenant can't read another's entry. `?tenantId=` is ignored (tested). The `v1` lets a future format change roll out without clearing Redis. |
+| **Value** | JSON `{ settings, version, updatedAt, cachedAt }`. Anything unparsable or the wrong shape is treated as a miss, deleted and rebuilt. |
+| **Defaults** | Live in code (`server/src/settings/schema.js`), not in the database, so a tenant that never saved anything gets complete settings and adding a setting needs no data migration. Stored values that are missing or invalid silently fall back to the default. |
+
+**Invalidation: four layers, each covering a gap in the one before**
+
+1. **Delete after commit.** A save runs in one transaction (`SELECT … FOR UPDATE`, merge, `UPDATE`); only *after* `COMMIT` is the key deleted. Deleting *before* commit would let a concurrent reader re-cache the old row. I **delete rather than overwrite** the key: two concurrent saves could otherwise write to Redis in a different order than they committed and leave an old value cached; a delete is order-independent.
+2. **In-process race guard + single-flight.** Each key has a generation counter bumped on every invalidation. A read that began *before* a save and finishes *after* it sees the counter has moved and refuses to write its (now stale) result into Redis. Concurrent cold reads share one database query (no stampede).
+3. **Remembered failed deletes.** If `DEL` fails because Redis is unreachable, the key is added to a *pending invalidation* set. While a key is pending the cache is bypassed for it (so the old value can't be served), and the delete is retried when Redis reconnects or on the next read. This is the case that silently breaks most caches: *Redis blips, the delete is lost, Redis returns still holding yesterday's data.*
+4. **TTL backstop.** Every entry expires after `SETTINGS_CACHE_TTL_SECONDS` (default 300 s, ±10 % jitter so keys created together don't expire together). Whatever the layers above miss, staleness is bounded.
+
+**Plus:** `version` increments on every save and powers **optimistic locking** (`expectedVersion` → `409 EDIT_CONFLICT`), so two admins can't silently overwrite each other. A "Refresh from database" button (and `POST /api/settings/cache/purge`) clears this tenant's entry on demand.
+
+### Graceful degradation
+
+Redis is an optimisation, never a dependency.
+
+**Backend**
+
+| Situation | What happens |
+|---|---|
+| `REDIS_URL` unset | Cache `disabled`. Everything reads/writes PostgreSQL. |
+| Redis down or unreachable | Reads go to PostgreSQL (`meta.cache: "bypass"`, header `X-Cache: BYPASS`). Saves succeed and report `invalidation-deferred`. `/api/health` stays **200** with `status: "degraded"` (a load balancer must not pull a working API out of rotation for a cache outage). |
+| Redis hangs (accepts connections, never answers) | 250 ms command timeout; the request falls back immediately. Tested with a socket that never replies. |
+| Redis returns | Reconnects in the background with capped backoff; no restart. Pending deletes are flushed; the cache refills on the next read. |
+
+How: `enableOfflineQueue: false` (commands fail instantly instead of piling up while disconnected), `commandTimeout`, an `error` listener (log at most once per 30 s), and a wrapper whose methods **never throw**.
+
+**Frontend** (`client/src/lib/useSettings.js`), three layers:
+
+1. **Normal:** the API answers; the badge says whether from cache or database.
+2. **Cache down:** the API still answers (from PostgreSQL) and says so; the page shows an amber notice and the pill changes. The cache panel's refresh button is disabled. Everything else works, and the status poll clears the notice when Redis returns.
+3. **API unreachable:** the page falls back to the last copy it stored in `localStorage` (labelled with its age) and **pauses editing**, because saving against a possibly outdated copy invites conflicts. It reloads by itself when the browser comes back online, or via *Try again now*. With no stored copy you get a normal error state with a retry button.
+
+### Settings API
+
+All routes require a session. Reading is open to any member; changing settings and the cache controls need an **owner or admin**.
+
+| Method & path | Purpose |
+|---|---|
+| `GET /api/settings` | `{ settings, version, updatedAt, meta }`. `meta.cache` is `hit` / `miss` / `bypass` / `disabled`, mirrored in the `X-Cache` header. |
+| `PATCH /api/settings` | Partial update. Body may contain any settings plus optional `expectedVersion`. `422` per-field errors, `409 EDIT_CONFLICT`. Response `meta.cache`: `invalidated` / `invalidation-deferred` / `disabled`. |
+| `GET /api/settings/cache-status` | `{ redis: up\|down\|disabled, degraded, entryCached, expiresInSeconds, ttlSeconds, stats }`. Never fails because Redis is down. |
+| `POST /api/settings/cache/purge` | Drops **this tenant's** cached entry. |
+| `GET /api/health` | `{ status: ok\|degraded, database, cache }`. |
+
+Settings: `timezone`, `defaultDurationMinutes` (5–480), `bufferMinutes` (0–120), `minNoticeHours` (0–720), `maxAdvanceDays` (1–365), `businessHoursStart` / `businessHoursEnd` (`HH:MM`, end after start), `allowOnlineBooking`, `brandColor` (`#RRGGBB`), `confirmationMessage` (≤ 500 chars). Unknown fields are rejected, like every other endpoint. Data lives in the existing `tenants.settings` JSONB column and `tenants.timezone`; migration `006_tenant_settings.sql` only adds `settings_version`. Tenant isolation is still enforced by RLS on the database side. Responses carry `Cache-Control: no-store`. Postman requests are in the collection's *Settings & cache* folder.
+
+### Settings page UI
+
+Route `/app/settings` (owners and admins; members are redirected and the API enforces it too).
+
+| Indicator | Where | Meaning |
+|---|---|---|
+| **Save state** | Sticky bar at the bottom | *All changes saved* · *Unsaved changes* · *Fix the highlighted fields to save* · *Saving…* · *Saved at 10:42 AM · Cache refreshed* · error / conflict messages. It is an `aria-live` region. |
+| **Source badge** | Page header | *Loaded from cache · refreshes in 4m 05s* · *Loaded from database · now cached* · *Loaded from database · cache unavailable* · *Offline copy from this browser · saved 10:31 AM* |
+| **Cache pill** | Page header | Live (polled every 10 s while the tab is visible): *Cache online* / *Cache offline · using database* / *Cache not configured* |
+| **Cache panel** | Bottom of the page | Whether your entry is cached and when it expires, settings version, hit/miss/fallback counters, *Refresh from database* |
+
+Also: per-field validation that mirrors the server (errors appear after a field is touched or a save is attempted), server errors shown on the right field, only changed fields are sent, a *Discard* button, and a warning before closing the tab with unsaved edits.
+
+### Limits and honest notes
+
+- **The settings are stored, cached and editable, but the booking rules do not read them yet.** Week 5 is about the caching layer and admin UI; wiring `bufferMinutes`, `minNoticeHours` and the rest into booking validation is a natural next step (the cached read makes that cheap).
+- **Invalidation is per API process for races.** The generation counter and single-flight map are in memory. With several API instances, a read on instance A that races a save on instance B could re-cache an old value; the TTL (default 5 min) bounds that. Making it airtight across instances would need a tombstone or version check in Redis (Lua), which I judged more machinery than this feature warrants.
+- **Pending deletes are lost on a process restart.** If Redis *and* the API both go down right after a save that couldn't invalidate, the old entry can survive until its TTL.
+- **Redis stats are process-wide counters**, not per tenant.
+- **Docker.** The cache tests were run against real Redis 7 and PostgreSQL 16 processes directly; `docker-compose.yml` was updated carefully, but I had no Docker daemon available to run `docker compose up` itself. Please run it once on your machine.
+
+---
+
 ## Testing
 
 ```bash
@@ -707,17 +835,20 @@ npm run test:isolation   # 9 RLS checks, incl. idempotency_keys, subscriptions, 
 npm run test:api         # 13 end-to-end checks: idempotency (replay, reuse, 8 concurrent), validation, RBAC, cross-tenant 404s
 npm run test:billing     # 27 checks: real webhook signatures, duplicates, 6 parallel deliveries, out-of-order, failure + redelivery, checkout, change-plan, portal, sync
 npm run test:realtime    # 15 checks over REAL WebSockets with real Yjs clients: auth/origin/tenant rules, two users syncing, simultaneous edits, spoof-proof presence, typing, saved confirmation, offline merge, auto-reconnect, size cap, REST<->live sync, optimistic locking, delete handling
-npm test                 # all four
+npm run test:cache       # 24 checks against REAL Redis + PostgreSQL: hit/miss, invalidation, read-your-writes, TTL expiry, stampede, in-flight race, tenant isolation, optimistic locking, and outages (Redis refused, hung, DEL failing, then recovering)
+npm test                 # all five (needs REDIS_URL set)
 
 # from client/  (API running + database seeded)
-npm test                 # 30 tests in 6 files: caret/diff/CRDT unit tests, a two-user simulation of the notes UI (sync, presence, typing, save status, offline + reconnect), version-conflict form, provider wiring, billing UI, and real-API flows
+npm test                 # 41 tests in 7 files (+11 for the Settings page: save states, 422s, conflicts, Redis down/up, API unreachable + browser copy, role gate): caret/diff/CRDT unit tests, a two-user simulation of the notes UI (sync, presence, typing, save status, offline + reconnect), version-conflict form, provider wiring, billing UI, and real-API flows
 ```
 
 The real-time tests start the actual API + WebSocket server on a random port and connect real Yjs clients (several users and tabs), so broadcasting and state synchronisation are verified end to end. The notes UI tests replace the network with an in-memory hub that behaves like the server, which lets them script offline periods precisely.
 
 The billing tests run the API in-process with a **fake Stripe client** (no network, no keys needed) but use Stripe's **real** webhook signing and verification code. Calls to the real Stripe API happen only when you use the app with your test keys.
 
-In Docker: `docker compose exec server npm test`.
+The cache tests simulate outages with *real* failures (a closed port, a TCP server that never answers, a `DEL` that throws), and I checked they have teeth by deliberately removing the race guard, the pending-invalidation memory and the invalidation itself: each removal made the matching checks fail.
+
+In Docker: `docker compose exec server npm test` (Redis is reachable there as `redis://redis:6379`).
 
 ---
 
@@ -733,6 +864,9 @@ Validated at startup with Zod (`server/src/config/env.js`); the API refuses to b
 | `DATABASE_URL` | Runtime connection as `app_user` (RLS applies) |
 | `JWT_SECRET` | Signing secret, **min 32 chars** |
 | `JWT_EXPIRES_IN` | Session lifetime (default `7d`) |
+| `REDIS_URL` | *(optional)* `redis://host:6379`. Blank = no cache (the app works exactly as before). Docker Compose sets it to `redis://redis:6379` |
+| `REDIS_PORT` | Host port for the Redis container (default `6379`) |
+| `SETTINGS_CACHE_TTL_SECONDS` | Safety-net expiry for cached settings (default `300`, range 5–86400) |
 | `CLIENT_ORIGIN` | Allowed CORS origin and reset-link base |
 | `PORT`, `NODE_ENV` | API port and mode |
 | `STRIPE_SECRET_KEY` | *(optional)* `sk_test_…`; enables Checkout, plan changes, portal, sync |
@@ -761,33 +895,35 @@ All three start on the **Free** plan (a plan only changes through Stripe). Each 
 
 ```
 slotwise/
-├── docker-compose.yml          # db + server + client
+├── docker-compose.yml          # db + redis + server + client
 ├── .env.example
 ├── server/
 │   ├── Dockerfile
-│   ├── scripts/                # verify-isolation.js, verify-bookings-api.js, verify-billing.js, verify-realtime.js, stripe-setup.js
+│   ├── scripts/                # verify-isolation.js, verify-bookings-api.js, verify-billing.js, verify-realtime.js, verify-cache.js, stripe-setup.js
 │   └── src/
 │       ├── config/env.js       # Zod env validation
 │       ├── db/
-│       │   ├── migrations/     # 001_init, 002_rls, 003_idempotency_and_booking_rules, 004_billing, 005_collab_notes
+│       │   ├── migrations/     # 001_init, 002_rls, 003_idempotency_and_booking_rules, 004_billing, 005_collab_notes, 006_tenant_settings
 │       │   ├── pool.js         # runtime pool + withTenant() + resolveTenant()
 │       │   ├── admin.js        # owner pool (migrate/seed only)
 │       │   ├── migrate.js      # tiny migration runner (+ creates app_user)
 │       │   └── seed.js
+│       ├── cache/              # redis.js (never-throws Redis wrapper: timeouts, reconnect, pending invalidations, stats)
+│       ├── settings/           # schema.js (defaults + validation), service.js (cache-aside read, transactional write, invalidation)
 │       ├── realtime/           # server.js (upgrade auth, sockets, heartbeat), rooms.js (Yjs rooms, persistence, awareness)
 │       ├── billing/            # plans.js, stripeClient.js, sync.js (subscription/invoice upserts), webhooks.js (event processor)
 │       ├── lib/                # schemas, bookingSchemas, idempotency, retry, HttpError, asyncRouter
 │       ├── middleware/         # auth, validate, errorHandler
-│       ├── routes/             # auth.js, tenants.js, bookings.js, billing.js, webhooks.js
+│       ├── routes/             # auth.js, tenants.js, bookings.js, billing.js, settings.js, webhooks.js
 │       ├── app.js
 │       └── index.js
 └── client/
     ├── Dockerfile
     ├── tests/                  # unit + jsdom UI tests (notes, billing, conflict, provider, ytext binding)
     └── src/
-        ├── components/         # AppLayout, Modal, BookingFormModal, BookingDetailModal, BillingBits, CollaborativeNotes, PresenceAvatars, ConnectionBanner, States, Field, ...
-        ├── lib/                # api (retry), toast, dates, money, useApi, useBilling, useCollabNotes, ytextBinding, useOnline, validation, useForm, AuthContext, BookingsContext
-        └── pages/              # Calendar, BookingsList, Billing, Plans, Onboarding, Login, Register, ForgotPassword, ResetPassword
+        ├── components/         # AppLayout, Modal, BookingFormModal, BookingDetailModal, BillingBits, CacheIndicators, CollaborativeNotes, PresenceAvatars, ConnectionBanner, States, Field, ...
+        ├── lib/                # api (retry), toast, dates, money, useApi, useBilling, useSettings, useCollabNotes, ytextBinding, useOnline, validation, useForm, AuthContext, BookingsContext
+        └── pages/              # Calendar, BookingsList, Billing, Plans, Settings, Onboarding, Login, Register, ForgotPassword, ResetPassword
 ```
 `docs/postman/` holds the API collection.
 
@@ -817,6 +953,14 @@ slotwise/
 - **Saving is confirmed with state vectors, not timers.** The "All changes saved" label is true: it appears only after the server reports it stored the client's last operation.
 - **Plain text mirrored next to the CRDT.** `bookings.notes` stays a normal column, so search, lists, exports and the REST API need no CRDT knowledge, and the CRDT can be rebuilt from it.
 - **Reuse the battle-tested protocol** (`y-websocket` message format) with a hand-written, small, authenticated server, instead of the library's unauthenticated demo server.
+- **Cache-aside, with PostgreSQL as the only source of truth.** Redis can be lost at any moment without losing data, which is what makes graceful degradation possible.
+- **Invalidate by deleting, after commit.** Overwriting the cache on write can leave an old value behind when two saves interleave; deleting can't, and it costs one extra read.
+- **A cache that can't be trusted to stay reachable must remember failed deletes.** Otherwise an outage can resurrect stale data when Redis returns.
+- **Fail fast, not slow.** No offline queue and a short command timeout: during an outage requests fall back instantly instead of waiting on a dead connection.
+- **Health says "degraded", not "down"** when only the cache is gone, so infrastructure keeps routing traffic to a working API.
+- **Defaults in code, not in the database**, so new settings need no data migration and bad stored values can't break the page.
+- **Pause editing on an offline copy.** Showing the last known settings is helpful; letting someone save against them is how overwrites happen.
+- **On a conflict, rebase instead of discard.** The form keeps what the user typed and adopts everything else from the newer version, so saving again can't revert the other admin's change.
 - **Zod on both sides** gives instant UX feedback while the server stays the source of truth.
 
 ---
@@ -840,6 +984,10 @@ slotwise/
 | WebSocket `403` in the browser console | The page's origin doesn't match `CLIENT_ORIGIN` in `.env` (production), or you opened it on a different port |
 | WebSocket `401` | Your session expired; sign in again |
 | Notes box is empty after switching bookings | Each booking has its own document; the box fills as soon as it says *All changes saved* |
+| Settings page says *Cache offline* | Redis isn't running or `REDIS_URL` is wrong. `docker compose up redis` (or start Redis locally). The app keeps working meanwhile |
+| Settings page says *Cache not configured* | `REDIS_URL` is blank; set it and restart the API |
+| `npm run test:cache` says `REDIS_URL is not set` | Set `REDIS_URL=redis://localhost:6379` in `.env` and make sure Redis is running |
+| `column "settings_version" does not exist` | Run the new migration: `npm run migrate` (Docker does this on start) |
 | Calendar looks empty | Seed bookings are dated relative to the day you seeded. Run `npm run seed:reset`, or create some |
 
 ---
@@ -850,4 +998,5 @@ slotwise/
 - [x] **Week 2:** Idempotent booking APIs, error schema, Postman collection, calendar/list UI, toasts and retry
 - [x] **Week 3:** Stripe subscriptions, pricing page, checkout, billing history, signed and idempotent webhooks with retries
 - [x] **Week 4:** Real-time collaborative notes (WebSockets + Yjs CRDT), presence and typing indicators, auto-save status, optimistic concurrency, reconnection and offline handling, multi-user tests
-- [ ] **Remaining from the overall project brief:** Redis cache for tenant configuration (with invalidation), a documented zero-downtime migration procedure, and cloud deployment
+- [x] **Week 5:** Redis (Docker) caching of tenant settings with layered invalidation and coherency tests, tenant admin Settings page with save-state and cache-status indicators, graceful degradation to PostgreSQL on both backend and frontend
+- [ ] **Remaining from the overall project brief:** make booking rules consume the cached settings, a documented zero-downtime migration procedure, and cloud deployment

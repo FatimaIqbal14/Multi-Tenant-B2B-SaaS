@@ -71,6 +71,7 @@ export function describeError(err) {
   if (err.status === 402) return { title: 'Your card was declined', message: err.message };
   if (err.status >= 500) return { title: 'Something went wrong on our side', message: err.requestId ? `Reference: ${err.requestId.slice(0, 8)}` : 'Please try again.' };
   if (err.status === 429) return { title: 'Too many requests', message: 'Wait a moment and try again.' };
+  if (err.code === 'EDIT_CONFLICT') return { title: 'Someone else saved first', message: err.message };
   if (err.status === 403) return { title: 'You don’t have permission', message: err.message };
   if (err.status === 404) return { title: 'Not found', message: err.message };
   return { title: 'Couldn’t save', message: err.message };
@@ -111,6 +112,12 @@ export const api = {
   resumePlan: () => request('/billing/resume', { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() } }),
   openPortal: () => request('/billing/portal', { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() } }),
   syncBilling: () => request('/billing/sync', { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() } }),
+
+  // tenant settings (Week 5). Reading is open to every member; saving and the cache controls are owner/admin only.
+  getSettings: (opts) => request('/settings', opts),
+  saveSettings: (body, opts) => request('/settings', { method: 'PATCH', body, ...opts }),
+  getCacheStatus: (opts) => request('/settings/cache-status', opts),
+  purgeSettingsCache: () => request('/settings/cache/purge', { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() } }),
 };
 
 /** acme.localhost:5173 or acme.slotwise.app -> "acme". Plain localhost -> null. */

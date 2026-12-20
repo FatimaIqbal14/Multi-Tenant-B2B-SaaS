@@ -10,6 +10,7 @@ import CalendarPage from './pages/CalendarPage.jsx';
 import BookingsListPage from './pages/BookingsListPage.jsx';
 import BillingPage from './pages/BillingPage.jsx';
 import PlansPage from './pages/PlansPage.jsx';
+import SettingsPage from './pages/SettingsPage.jsx';
 
 function Protected({ children }) {
   const { session, loading } = useAuth();
@@ -17,7 +18,7 @@ function Protected({ children }) {
   return session ? children : <Navigate to="/login" replace />;
 }
 
-/** Billing is for owners and admins; members are sent back to the calendar (the API enforces it too). */
+/** Billing and Settings are for owners and admins; members are sent back to the calendar (the API enforces it too). */
 function RoleGate({ roles }) {
   const { session } = useAuth();
   return roles.includes(session.user.role) ? <Outlet /> : <Navigate to="/app/calendar" replace />;
@@ -46,6 +47,7 @@ export default function App() {
         <Route element={<RoleGate roles={['owner', 'admin']} />}>
           <Route path="billing" element={<BillingPage />} />
           <Route path="billing/plans" element={<PlansPage />} />
+          <Route path="settings" element={<SettingsPage />} />
         </Route>
       </Route>
 
