@@ -1,3 +1,4 @@
+import { logger } from '../ops/logger.js';
 import { HttpError } from '../lib/httpError.js';
 import { env } from '../config/env.js';
 
@@ -14,7 +15,6 @@ function fromStripeError(err) {
 
 export function notFound(_req, _res, next) { next(new HttpError(404, 'Route not found.')); }
 
-// eslint-disable-next-line no-unused-vars
 export function errorHandler(err, req, res, _next) {
   let status = 500;
   let code = 'INTERNAL_ERROR';
@@ -25,7 +25,7 @@ export function errorHandler(err, req, res, _next) {
     ({ status, code, message, fields } = err);
   } else if (typeof err.type === 'string' && err.type.startsWith('Stripe')) {
     ({ status, code, message } = fromStripeError(err));
-    console.error(`[${req.id}] Stripe ${err.type}: ${err.message}`);
+    (req.log ?? logger).error({ stripeType: err.type, err: err.message }, 'Stripe request failed');
   } else if (err.type === 'entity.parse.failed') {
     [status, code, message] = [400, 'BAD_REQUEST', 'The request body is not valid JSON.'];
   } else if (err.type === 'entity.too.large') {
@@ -35,7 +35,7 @@ export function errorHandler(err, req, res, _next) {
   } else if (err.code === '23514') {            // check_violation (last line of defence)
     [status, code, message] = [422, 'VALIDATION_ERROR', 'A value is outside the allowed range.'];
   } else {
-    console.error(`[${req.id}]`, err);
+    (req.log ?? logger).error({ err }, 'unhandled error');
   }
 
   res.status(status).json({

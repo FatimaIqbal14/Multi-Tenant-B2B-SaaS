@@ -47,7 +47,7 @@ export default function Onboarding() {
     setStep(2);
   });
 
-  const create = admin.handleSubmit(async ({ confirmPassword, ...account }) => {
+  const create = admin.handleSubmit(async ({ confirmPassword: _confirm, ...account }) => {
     setBusy(true); setFormError('');
     try {
       const s = await api.onboard({ ...org.values, ...account });

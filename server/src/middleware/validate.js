@@ -11,7 +11,7 @@ export const validate = (schema, source = 'body') => (req, _res, next) => {
     const fields = {};
     for (const issue of result.error.issues) {
       if (issue.code === 'unrecognized_keys') {
-        for (const k of issue.keys) fields[k] ??= 'Unknown field';
+        for (const k of issue.keys) fields[[...issue.path, k].join('.')] ??= 'Unknown field';
       } else {
         fields[issue.path.join('.') || 'form'] ??= issue.message;
       }

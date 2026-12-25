@@ -63,7 +63,13 @@ export default function BookingsListPage() {
       ) : !data ? (
         <ListSkeleton />
       ) : data.data.length === 0 ? (
-        filtersActive ? (
+        !q && !status && range === 'all' ? (
+          <EmptyState title="No bookings yet" message="Create your first booking to see it here."
+            action={<button className="btn !w-auto" onClick={() => openCreate()}>New booking</button>} />
+        ) : !q && !status && range === 'past' ? (
+          <EmptyState title="No past bookings" message="Bookings move here once they have ended."
+            action={<button className="btn !w-auto" onClick={clear}>Show upcoming</button>} />
+        ) : filtersActive ? (
           <EmptyState title="No bookings match" message="Try a different search or filter."
             action={<button className="btn !w-auto" onClick={clear}>Clear filters</button>} />
         ) : (

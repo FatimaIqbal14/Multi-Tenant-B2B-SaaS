@@ -1,4 +1,27 @@
+# The whole stack, built for production:   cp .env.example .env && docker compose up --build
+# Then open http://localhost:8080.   For hot reload while coding, see docker-compose.dev.yml.
 name: slotwise
+
+# Shared by the one-shot migration job and the API.
+x-api-environment: &api-environment
+  NODE_ENV: production
+  PORT: 4000
+  CLIENT_ORIGIN: ${PUBLIC_URL:-http://localhost:8080}
+  TRUST_PROXY: 1
+  # This stack is served over plain http on your machine. Behind HTTPS set COOKIE_SECURE=true.
+  COOKIE_SECURE: ${COOKIE_SECURE:-false}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  LOG_RESET_LINKS: ${LOG_RESET_LINKS:-false}
+  JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env (copy .env.example)}
+  JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-7d}
+  STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+  STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+  STRIPE_PORTAL_CONFIGURATION_ID: ${STRIPE_PORTAL_CONFIGURATION_ID:-}
+  REDIS_URL: redis://redis:6379
+  SETTINGS_CACHE_TTL_SECONDS: ${SETTINGS_CACHE_TTL_SECONDS:-300}
+  APP_DB_PASSWORD: ${APP_DB_PASSWORD:?Set APP_DB_PASSWORD in .env}
+  DATABASE_ADMIN_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+  DATABASE_URL: postgresql://app_user:${APP_DB_PASSWORD}@db:5432/${POSTGRES_DB}
 
 services:
   db:
@@ -8,71 +31,61 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
-    ports:
-      - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      # -h 127.0.0.1: during first-time setup Postgres listens only on its socket and is not ready for others yet.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 3s
       timeout: 3s
       retries: 20
 
-  # Week 5: cache. Capped at 64 MB and evicts least-recently-used keys, so it can never grow without bound.
-  # The API does NOT depend on it being healthy: if Redis is down the API serves from PostgreSQL (graceful degradation).
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    # A cache and message bus, not a database: bounded memory, evict least-recently-used keys, no persistence.
     command: ["redis-server", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
-    ports:
-      - "${REDIS_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 3s
       timeout: 3s
       retries: 20
 
-  server:
+  # Runs once, then exits. The API starts only after it succeeds.
+  migrate:
     build: ./server
-    restart: unless-stopped
+    image: slotwise-server
     depends_on:
       db:
         condition: service_healthy
     environment:
-      NODE_ENV: ${NODE_ENV:-development}
-      PORT: 4000
-      CLIENT_ORIGIN: ${CLIENT_ORIGIN:-http://localhost:5173}
-      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
-      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-7d}
-      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
-      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
-      STRIPE_PORTAL_CONFIGURATION_ID: ${STRIPE_PORTAL_CONFIGURATION_ID:-}
-      REDIS_URL: ${REDIS_URL_DOCKER:-redis://redis:6379}
-      SETTINGS_CACHE_TTL_SECONDS: ${SETTINGS_CACHE_TTL_SECONDS:-300}
-      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?Set APP_DB_PASSWORD in .env}
-      DATABASE_ADMIN_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
-      DATABASE_URL: postgresql://app_user:${APP_DB_PASSWORD}@db:5432/${POSTGRES_DB}
-    ports:
-      - "4000:4000"
-    volumes:
-      - ./server/src:/app/src
-      - ./server/scripts:/app/scripts
-    # migrate + seed are idempotent, so this is safe on every start
-    command: sh -c "npm run setup && npm run dev"
+      <<: *api-environment
+      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}       # set to false for a real deployment: the demo accounts are public
+    command: ["sh", "-c", "node src/db/migrate.js && if [ \"$$SEED_DEMO_DATA\" = true ]; then node src/db/seed.js; fi"]
+    restart: "no"
+    healthcheck:
+      disable: true
 
-  client:
+  # No fixed host port, so it can be scaled:  docker compose up --scale server=2
+  server:
+    image: slotwise-server
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started        # not "healthy": the API works without Redis, so it never blocks on it
+    environment: *api-environment
+    stop_grace_period: 15s
+
+  web:
     build: ./client
     restart: unless-stopped
     depends_on:
-      - server
-    environment:
-      API_PROXY_TARGET: http://server:4000
-      VITE_USE_POLLING: "true"
+      server:
+        condition: service_healthy
     ports:
-      - "5173:5173"
-    volumes:
-      - ./client/src:/app/src
-      - ./client/index.html:/app/index.html
+      - "${WEB_PORT:-8080}:8080"
 
 volumes:
   pgdata:

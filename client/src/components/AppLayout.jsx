@@ -1,12 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, NavLink, Outlet, useNavigate, useSearchParams } from 'react-router-dom';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { Link, NavLink, Outlet, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { Brand } from './AuthLayout.jsx';
 import BookingFormModal from './BookingFormModal.jsx';
-import BookingDetailModal from './BookingDetailModal.jsx';
+import ErrorBoundary from './ErrorBoundary.jsx';
 import ConnectionBanner from './ConnectionBanner.jsx';
+import { SettingsProvider } from '../lib/SettingsContext.jsx';
 import { BookingsContext } from '../lib/BookingsContext.jsx';
 import { useAuth } from '../lib/AuthContext.jsx';
 import { planLabel, shortDate } from './BillingBits.jsx';
+
+// Holds the live editor (and the Yjs library), so it is only downloaded when a booking is first opened.
+const BookingDetailModal = lazy(() => import('./BookingDetailModal.jsx'));
 
 const NAV = [
   { to: '/app/calendar', label: 'Calendar', icon: 'M7 2v3M17 2v3M3 9h18M5 4h14a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z' },
@@ -15,7 +19,7 @@ const NAV = [
 
 const BILLING_NAV = { to: '/app/billing', label: 'Billing', icon: 'M2 7a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2zM2 10h20' };
 
-const SETTINGS_NAV = { to: '/app/settings', label: 'Settings', icon: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z' };
+const SETTINGS_NAV = { to: '/app/settings', label: 'Settings', icon: 'M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6' };
 
 const Icon = ({ d }) => (
   <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d} /></svg>
@@ -24,6 +28,7 @@ const Icon = ({ d }) => (
 export default function AppLayout() {
   const { session, signOut, refresh: refreshSession } = useAuth();
   const nav = useNavigate();
+  const { pathname } = useLocation();
   const [params, setParams] = useSearchParams();
   const [version, setVersion] = useState(0);
   const [form, setForm] = useState(null);           // null | { booking?, defaults? }
@@ -57,6 +62,7 @@ export default function AppLayout() {
 
   return (
     <BookingsContext.Provider value={ctx}>
+      <SettingsProvider tenantId={tenant.id}>
       <div className="min-h-screen lg:grid lg:grid-cols-[264px_minmax(0,1fr)]">
         {/* Desktop sidebar */}
         <aside className="sticky top-0 hidden h-screen flex-col bg-harbor p-5 text-white lg:flex">
@@ -116,7 +122,11 @@ export default function AppLayout() {
             </div>
           )}
 
-          <main className="px-4 pb-28 pt-6 sm:px-8 lg:pb-10 lg:pt-8"><Outlet /></main>
+          <main className="px-4 pb-28 pt-6 sm:px-8 lg:pb-10 lg:pt-8">
+            <ErrorBoundary resetKey={pathname} inline>
+              <Suspense fallback={<p className="text-ink/60">Loading…</p>}><Outlet /></Suspense>
+            </ErrorBoundary>
+          </main>
 
           {/* Mobile bottom tabs */}
           <nav aria-label="Main" className="fixed inset-x-0 bottom-0 z-20 grid border-t border-line bg-white pb-[env(safe-area-inset-bottom)] lg:hidden"
@@ -132,12 +142,16 @@ export default function AppLayout() {
       </div>
 
       {detailId && !form && (
+        <ErrorBoundary resetKey={detailId} inline>
+        <Suspense fallback={null}>
         <BookingDetailModal
           key={detailId} id={detailId} version={version}
           onClose={closeDetail}
           onEdit={(booking) => setForm({ booking })}
           onDeleted={() => { closeDetail(); refresh(); }}
         />
+        </Suspense>
+        </ErrorBoundary>
       )}
       {form && (
         <BookingFormModal
@@ -147,6 +161,7 @@ export default function AppLayout() {
           onConflict={() => { setForm(null); refresh(); }}
         />
       )}
+      </SettingsProvider>
     </BookingsContext.Provider>
   );
 }

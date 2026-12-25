@@ -8,11 +8,12 @@ export function issueSession(res, user) {
   const token = jwt.sign({ sub: user.id, tid: user.tenant_id, role: user.role }, env.JWT_SECRET, {
     expiresIn: env.JWT_EXPIRES_IN,
   });
+  const { exp } = jwt.decode(token);
   res.cookie(COOKIE, token, {
     httpOnly: true,                       // JavaScript in the browser can't read it (XSS defence)
     sameSite: 'lax',                      // basic CSRF defence
-    secure: env.NODE_ENV === 'production',
-    maxAge: 7 * 24 * 60 * 60 * 1000,
+    secure: env.COOKIE_SECURE,
+    maxAge: exp * 1000 - Date.now(),        // the cookie lives exactly as long as the token inside it
   });
 }
 

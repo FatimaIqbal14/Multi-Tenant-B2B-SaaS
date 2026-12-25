@@ -1,107 +1,106 @@
 import Redis from 'ioredis';
 
+/** Thrown for ANY reason the cache can't be used right now. Callers treat it as "go to the database". */
+export class CacheUnavailable extends Error {
+  constructor(reason) {
+    super(`cache unavailable: ${reason}`);
+    this.reason = reason;
+  }
+}
+
 /**
- * A deliberately small Redis wrapper whose one job is to make Redis OPTIONAL at runtime.
+ * A Redis connection that can never take the app down with it.
  *
- * Contract: no method here ever throws or hangs. When Redis is missing, slow or down, reads report
- * "not available" and writes return false, and the caller carries on with PostgreSQL.
- *
- *  - enableOfflineQueue:false -> while disconnected, commands fail immediately instead of queueing up
- *    (a queue would turn an outage into a pile of hanging requests, then a burst when Redis returns).
- *  - commandTimeout           -> a half-dead connection can't stall a request for long either.
- *  - retryStrategy            -> reconnects forever in the background with capped backoff; no restart needed.
- *  - pending invalidations    -> if a DEL fails, we remember the key and refuse to serve it from cache until
- *                                the DEL has gone through (otherwise a stale value could outlive an update).
+ *  - Commands FAIL FAST when Redis is unreachable (no offline queue, 150 ms command timeout), so a dead Redis
+ *    costs a request a few milliseconds, not seconds of waiting.
+ *  - A circuit breaker: after 3 consecutive failures the cache is skipped entirely for 5 s, then one request probes it again.
+ *  - It reconnects forever with backoff, and runs "on ready" hooks BEFORE serving traffic again (used to remove cache
+ *    entries that were invalidated while Redis was unreachable).
+ *  - `url` undefined = caching disabled on purpose; everything still works.
  */
-const stats = { hits: 0, misses: 0, errors: 0, fallbacks: 0, invalidations: 0 };
-const pending = new Set();           // keys whose invalidation has not reached Redis yet
-let client = null;
-let lastErrorLog = 0;
+export function createRedisManager({
+  url, commandTimeoutMs = 150, breakerFailures = 3, breakerOpenMs = 5000, log = console,
+} = {}) {
+  let client = null;
+  let recovering = false;
+  let forcedOutage = false;                       // test hook: behave as if Redis were unreachable
+  let breakerOpenUntil = 0;
+  let failures = 0;
+  let announced = null;
+  const hooks = [];
+  const info = { lastError: null, downSince: null, lastRecoveredAt: null, connects: 0 };
 
-export function initCache(url, { commandTimeout = 250 } = {}) {
-  if (client) client.disconnect();
-  client = null;
-  if (!url) return;
-  client = new Redis(url, {
-    lazyConnect: false,
-    enableOfflineQueue: false,
-    maxRetriesPerRequest: 1,
-    connectTimeout: 1000,
-    commandTimeout,
-    retryStrategy: (times) => Math.min(times * 200, 2000),
-  });
-  // Without an 'error' listener ioredis would throw on every failed reconnect. Log at most once every 30 s.
-  client.on('error', (err) => {
-    if (Date.now() - lastErrorLog > 30000) {
-      lastErrorLog = Date.now();
-      console.warn(`[cache] Redis unavailable (${err.code ?? err.message}); serving from the database until it returns.`);
+  const announce = (state, detail) => {           // log each STATE CHANGE once, not every failed reconnect
+    if (announced === state) return;
+    announced = state;
+    log[state === 'up' ? 'info' : 'warn'](`[cache] redis ${state}${detail ? `: ${detail}` : ''}`);
+  };
+
+  if (url) {
+    client = new Redis(url, {
+      enableOfflineQueue: false,                  // when disconnected, commands reject immediately instead of piling up
+      maxRetriesPerRequest: 1,
+      connectTimeout: 1000,
+      commandTimeout: commandTimeoutMs,
+      retryStrategy: (attempt) => Math.min(attempt * 200, 2000),   // 0.2 s, 0.4 s ... capped at 2 s, never gives up
+    });
+    client.on('error', (err) => {
+      info.lastError = err.message;
+      info.downSince ??= new Date();
+      announce('down', err.message || 'connection error');
+    });
+    client.on('ready', async () => {
+      info.connects += 1;
+      recovering = true;
+      try { for (const hook of hooks) await hook(client); } catch (err) { log.error('[cache] recovery hook failed:', err.message); }
+      recovering = false;
+      failures = 0;
+      breakerOpenUntil = 0;
+      info.downSince = null;
+      info.lastRecoveredAt = new Date();
+      announce('up');
+    });
+  }
+
+  const status = () => {
+    if (!url) return 'disabled';
+    if (forcedOutage || recovering || client.status !== 'ready' || Date.now() < breakerOpenUntil) return 'down';
+    return 'up';
+  };
+
+  /** Run a Redis operation, or throw CacheUnavailable. Never lets a Redis problem escape as anything else. */
+  async function run(fn) {
+    if (!url) throw new CacheUnavailable('disabled');
+    if (forcedOutage) throw new CacheUnavailable('simulated outage');
+    if (recovering) throw new CacheUnavailable('recovering');
+    if (client.status !== 'ready') throw new CacheUnavailable(client.status);
+    if (Date.now() < breakerOpenUntil) throw new CacheUnavailable('circuit open');
+    try {
+      const result = await fn(client);
+      failures = 0;
+      return result;
+    } catch (err) {
+      failures += 1;
+      info.lastError = err.message;
+      if (failures >= breakerFailures) {
+        breakerOpenUntil = Date.now() + breakerOpenMs;
+        announce('degraded', `${failures} failures in a row; skipping the cache for ${breakerOpenMs / 1000}s`);
+      }
+      throw new CacheUnavailable(err.message);
     }
-  });
-  client.on('ready', () => {
-    console.log('[cache] Redis connected');
-    void flushPending();
-  });
-}
-
-/** 'disabled' (no REDIS_URL) | 'up' | 'down' */
-export function cacheStatus() {
-  if (!client) return 'disabled';
-  return client.status === 'ready' ? 'up' : 'down';
-}
-
-export const cacheStats = () => ({ ...stats, pendingInvalidations: pending.size });
-export const resetCacheStats = () => { for (const k of Object.keys(stats)) stats[k] = 0; };
-export const noteFallback = () => { stats.fallbacks += 1; };
-
-/** -> { ok: true, value: string|null, ttl: number|null }  |  { ok: false } */
-export async function cacheGet(key, { count = true } = {}) {
-  if (cacheStatus() !== 'up') return { ok: false };
-  try {
-    const [[e1, value], [e2, ttl]] = await client.multi().get(key).ttl(key).exec();
-    if (e1 || e2) throw e1 || e2;
-    if (value === null) { if (count) stats.misses += 1; return { ok: true, value: null, ttl: null }; }
-    if (count) stats.hits += 1;
-    return { ok: true, value, ttl: ttl >= 0 ? ttl : null };
-  } catch {
-    stats.errors += 1;
-    return { ok: false };
   }
+
+  return {
+    run,
+    status,
+    onReady: (hook) => hooks.push(hook),
+    defineCommand: (name, definition) => client?.defineCommand(name, definition),
+    snapshot() {
+      let target = null;
+      if (url) { const u = new URL(url); target = `${u.hostname}:${u.port || 6379}`; }   // never expose credentials
+      return { status: status(), target, lastError: info.lastError, downSince: info.downSince?.toISOString() ?? null, lastRecoveredAt: info.lastRecoveredAt?.toISOString() ?? null };
+    },
+    simulateOutage(on) { forcedOutage = Boolean(on); },     // for tests
+    close: () => client?.disconnect(),
+  };
 }
-
-export async function cacheSet(key, value, ttlSeconds) {
-  if (cacheStatus() !== 'up') return false;
-  try { await client.set(key, value, 'EX', ttlSeconds); return true; }
-  catch { stats.errors += 1; return false; }
-}
-
-/** Delete a key. If Redis can't be reached the key is remembered and retried (see flushPending). Returns true when the key is surely gone. */
-export async function cacheDel(key) {
-  stats.invalidations += 1;
-  if (cacheStatus() === 'disabled') return true;           // nothing was ever cached
-  try {
-    if (cacheStatus() !== 'up') throw new Error('down');
-    await client.del(key);
-    pending.delete(key);
-    return true;
-  } catch {
-    stats.errors += 1;
-    pending.add(key);
-    return false;
-  }
-}
-
-export const hasPendingInvalidation = (key) => pending.has(key);
-
-/** Retry every DEL that failed earlier. Runs when Redis reconnects, and before a read that touches a pending key. */
-export async function flushPending() {
-  for (const key of [...pending]) {
-    try { await client.del(key); pending.delete(key); } catch { /* still down: try again next time */ }
-  }
-}
-
-export async function cacheClose() {
-  if (client) { const c = client; client = null; await c.quit().catch(() => c.disconnect()); }
-}
-
-/** Test hook: the raw client, so tests can inspect Redis and inject faults. */
-export const rawClient = () => client;

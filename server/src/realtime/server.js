@@ -7,6 +7,7 @@ import * as awarenessProtocol from 'y-protocols/awareness';
 import { env } from '../config/env.js';
 import { withTenant } from '../db/pool.js';
 import { COOKIE } from '../middleware/auth.js';
+import { logger } from '../ops/logger.js';
 import {
   MSG_AWARENESS, MSG_SYNC, RoomNotFoundError, closeAllRooms, closeRoomIfIdle, openRoom,
 } from './rooms.js';
@@ -63,6 +64,30 @@ function send(ws, enc) {
   if (ws.readyState === 1) ws.send(encoding.toUint8Array(enc));
 }
 
+/**
+ * A client may only speak for itself: entries that would overwrite or remove ANOTHER user's presence are dropped.
+ */
+function ownPresenceOnly(room, ws, update) {
+  const decoder = decoding.createDecoder(update);
+  const kept = [];
+  const count = decoding.readVarUint(decoder);
+  for (let i = 0; i < count; i += 1) {
+    const clientId = decoding.readVarUint(decoder);
+    const clock = decoding.readVarUint(decoder);
+    const json = decoding.readVarString(decoder);
+    const owner = room.awareness.getStates().get(clientId)?.user?.id;
+    if (!owner || owner === ws.identity.id) kept.push([clientId, clock, json]);
+  }
+  const encoder = encoding.createEncoder();
+  encoding.writeVarUint(encoder, kept.length);
+  for (const [clientId, clock, json] of kept) {
+    encoding.writeVarUint(encoder, clientId);
+    encoding.writeVarUint(encoder, clock);
+    encoding.writeVarString(encoder, json);
+  }
+  return encoding.toUint8Array(encoder);
+}
+
 function onMessage(room, ws, data) {
   try {
     const decoder = decoding.createDecoder(new Uint8Array(data));
@@ -73,10 +98,11 @@ function onMessage(room, ws, data) {
       syncProtocol.readSyncMessage(decoder, reply, room.doc, ws);
       if (encoding.length(reply) > 1) send(ws, reply);
     } else if (type === MSG_AWARENESS) {
-      awarenessProtocol.applyAwarenessUpdate(room.awareness, decoding.readVarUint8Array(decoder), ws);
+      const update = ownPresenceOnly(room, ws, decoding.readVarUint8Array(decoder));
+      awarenessProtocol.applyAwarenessUpdate(room.awareness, update, ws);
     }
   } catch (err) {
-    console.error('[notes] bad message:', err.message);
+    logger.warn({ err: err.message }, 'bad notes message');
     ws.close(1003, 'Bad message');
   }
 }
@@ -102,7 +128,7 @@ function join(room, ws) {
 function leave(room, ws) {
   const controlled = room.conns.get(ws);
   room.conns.delete(ws);
-  if (controlled?.size) awarenessProtocol.removeAwarenessStates(room.awareness, [...controlled], null);   // tell others they left
+  if (controlled?.size) awarenessProtocol.removeAwarenessStates(room.awareness, [...controlled], 'left');   // tell others they left
   closeRoomIfIdle(room);
 }
 
@@ -133,7 +159,7 @@ function onConnection(ws, session, identity, bookingId) {
     })
     .catch((err) => {
       if (err instanceof RoomNotFoundError) ws.close(4404, 'Booking not found');   // 4404: client must not retry
-      else { console.error('[notes] open failed:', err.message); ws.close(4500, 'Try again later'); }
+      else { logger.error({ err: err.message }, 'opening notes failed'); ws.close(4500, 'Try again later'); }
     });
 }
 
@@ -157,7 +183,7 @@ export function attachRealtime(httpServer) {
   httpServer.on('upgrade', (req, socket, head) => {
     socket.on('error', () => {});
     onUpgrade(wss, req, socket, head).catch((err) => {
-      console.error('[notes] upgrade failed:', err.message);
+      logger.error({ err: err.message }, 'websocket upgrade failed');
       reject(socket, 500, 'Server Error');
     });
   });

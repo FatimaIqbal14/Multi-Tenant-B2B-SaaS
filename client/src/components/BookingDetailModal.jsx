@@ -67,7 +67,12 @@ export default function BookingDetailModal({ id, onClose, onEdit, onDeleted, ver
       {error && !booking && <ErrorState error={error} onRetry={reload} />}
       {booking && (
         <>
-          <div className="mb-2"><StatusPill status={booking.status} /></div>
+          <div className="mb-2 flex flex-wrap items-center gap-2">
+            <StatusPill status={booking.status} />
+            {booking.statusChangedAt && (
+              <span className="text-sm text-ink/60">since {fmtDate(booking.statusChangedAt, { month: 'short', day: 'numeric', year: 'numeric' })}</span>
+            )}
+          </div>
           <dl className="divide-y divide-line">
             <Row label="When">
               {fmtDate(booking.startsAt, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })}

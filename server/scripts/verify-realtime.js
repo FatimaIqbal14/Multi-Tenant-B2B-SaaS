@@ -252,6 +252,74 @@ await check('deleting a booking disconnects its editors with 4404 and they do NO
   stop(X);
 });
 
+// The three REST-vs-live-document gaps from the mentor feedback.
+const dbNotes = async (id) => (await adminPool.query('SELECT notes FROM bookings WHERE id = $1', [id])).rows[0].notes;
+
+await check('REST vs live 1: a REST edit made while a room save is pending is NOT overwritten by that save', async () => {
+  const b = await newBooking(owner, 'hello world');
+  const X = connect(member, b.id); await synced(X);
+  X.text.insert(X.text.length, ' TYPED');                                   // save is now debouncing in the room
+  await sleep(100);
+  const r = await rest(owner, 'PATCH', `/bookings/${b.id}`, { notes: 'HELLO world' });
+  assert.equal(r.status, 200);
+  await sleep(1500);                                                        // let the debounced save run
+  assert.equal(await dbNotes(b.id), 'HELLO world TYPED');
+  assert.equal(X.text.toString(), 'HELLO world TYPED');
+  stop(X);
+});
+
+await check('REST vs live 2: a room that is loading while REST writes cannot bring the old text back', async () => {
+  for (const roomFirst of [true, false]) {                                  // both orders of arrival at the lock
+    const b = await newBooking(owner, 'old text');
+    const blocker = await adminPool.connect();
+    await blocker.query('BEGIN');
+    await blocker.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 7))', [`notes:${b.id}`]);   // hold both back
+    let X; let patch;
+    const join = () => { X = connect(member, b.id); };
+    const write = () => { patch = rest(owner, 'PATCH', `/bookings/${b.id}`, { notes: 'NEW TEXT' }); };
+    const [first, second] = roomFirst ? [join, write] : [write, join];
+    first(); await sleep(250); second(); await sleep(250);
+    await blocker.query('COMMIT'); blocker.release();
+    assert.equal((await patch).status, 200);
+    await synced(X);
+    await until(() => X.text.toString() === 'NEW TEXT', `live text (room ${roomFirst ? 'first' : 'second'})`);
+    X.text.insert(0, '> ');                                                 // force the room to save once more
+    await sleep(1200);
+    assert.equal(await dbNotes(b.id), '> NEW TEXT');
+    stop(X);
+  }
+});
+
+await check('REST vs live 3: text typed by one person survives another person’s REST edit (merge, not replace-all)', async () => {
+  const b = await newBooking(owner, 'Agenda: budget');
+  const X = connect(member, b.id); await synced(X);
+  X.text.insert(X.text.length, ', hiring');                                 // not saved yet when the PATCH lands
+  assert.equal((await rest(owner, 'PATCH', `/bookings/${b.id}`, { notes: 'Meeting agenda: budget' })).status, 200);
+  await until(() => X.text.toString() === 'Meeting agenda: budget, hiring', 'merged text');
+  await sleep(1500);
+  assert.equal(await dbNotes(b.id), 'Meeting agenda: budget, hiring');
+  stop(X);
+});
+
+await check('presence: a client cannot take over another user’s presence entry', async () => {
+  const b = await newBooking(owner, '');
+  const X = connect(owner, b.id); const Y2 = connect(member, b.id);
+  await Promise.all([synced(X), synced(Y2)]);
+  X.awareness.setLocalStateField('typing', false);
+  await until(() => others(Y2).some((s) => s.user?.name === 'Maya Okafor'), 'Maya visible');
+  const encoding = await import('lib0/encoding');
+  const forged = encoding.createEncoder();                                  // Priya sends a state for MAYA's client id
+  encoding.writeVarUint(forged, 1); encoding.writeVarUint(forged, X.doc.clientID);
+  encoding.writeVarUint(forged, 9999); encoding.writeVarString(forged, '{"typing":true}');
+  const message = encoding.createEncoder();
+  encoding.writeVarUint(message, 1); encoding.writeVarUint8Array(message, encoding.toUint8Array(forged));
+  Y2.provider.ws.send(encoding.toUint8Array(message));
+  const Z = connect(member, b.id); await synced(Z);
+  await sleep(300);
+  assert.ok(others(Z).some((s) => s.user?.name === 'Maya Okafor'), 'Maya’s presence was taken over by someone else');
+  stop(X); stop(Y2); stop(Z);
+});
+
 // ------------------------------------------------------------------ cleanup
 clients.forEach((c) => { try { stop(c); } catch { /* already stopped */ } });
 await adminPool.query('DELETE FROM bookings WHERE id = ANY($1)', [created]);

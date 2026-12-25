@@ -1,3 +1,4 @@
+import { logger } from '../ops/logger.js';
 import express from 'express';
 import { Stripe } from '../billing/stripeClient.js';
 import { processStripeEvent } from '../billing/webhooks.js';
@@ -29,7 +30,7 @@ export const stripeWebhook = [
         const outcome = await processStripeEvent(event);
         res.json({ received: true, outcome });
       } catch (err) {
-        console.error(`[webhook ${event.id} ${event.type}] failed:`, err.message);
+        logger.error({ eventId: event.id, eventType: event.type, err: err.message }, 'webhook processing failed');
         // Any non-2xx makes Stripe retry this event automatically (hours of exponential backoff).
         throw new HttpError(500, 'Webhook processing failed; Stripe will retry.', undefined, 'WEBHOOK_PROCESSING_FAILED');
       }

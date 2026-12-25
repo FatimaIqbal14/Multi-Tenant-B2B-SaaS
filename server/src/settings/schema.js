@@ -1,69 +1,68 @@
 import { z } from 'zod';
 
-/**
- * The tenant settings contract. Defaults live HERE, not in the database, so a tenant that never
- * opened the settings page still gets sensible values and new settings can be added without a data migration.
- */
-export const DEFAULTS = Object.freeze({
-  timezone: 'UTC',
-  defaultDurationMinutes: 30,
-  bufferMinutes: 0,
-  minNoticeHours: 1,
-  maxAdvanceDays: 90,
-  businessHoursStart: '09:00',
-  businessHoursEnd: '17:00',
-  allowOnlineBooking: true,
-  brandColor: '#0E3B43',
-  confirmationMessage: '',
+// ---------------------------------------------------------------------------------------------------------
+// Tenant settings. Two groups:
+//   general : the organization's name and time zone (stored in their own tenants columns)
+//   booking : rules enforced when bookings are created or rescheduled (stored in tenants.settings -> booking)
+// ---------------------------------------------------------------------------------------------------------
+const isTimeZone = (tz) => { try { new Intl.DateTimeFormat('en', { timeZone: tz }); return true; } catch { return false; } };
+const hhmm = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use HH:MM (24-hour)');
+const whole = { invalid_type_error: 'Enter a whole number' };
+
+const generalFields = {
+  name: z.string().trim().min(2, 'Enter your organization name').max(80, 'Use 80 characters or fewer'),
+  timezone: z.string().refine(isTimeZone, 'Choose a valid time zone, e.g. Asia/Karachi'),
+};
+const bookingFields = {
+  defaultDurationMinutes: z.number(whole).int('Enter a whole number').min(5, 'At least 5 minutes').max(480, 'At most 480 minutes (8 hours)'),
+  minNoticeHours: z.number(whole).int('Enter a whole number').min(0, 'Cannot be negative').max(720, 'At most 720 hours (30 days)'),
+  maxDaysAhead: z.number(whole).int('Enter a whole number').min(1, 'At least 1 day').max(730, 'At most 730 days'),
+};
+
+export const DEFAULT_BOOKING = Object.freeze({
+  defaultDurationMinutes: 60,
+  minNoticeHours: 0,
+  maxDaysAhead: 365,
+  businessHours: Object.freeze({ start: '09:00', end: '17:00' }),
 });
 
-const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
-const isTimeZone = (tz) => {
-  try { new Intl.DateTimeFormat('en', { timeZone: tz }); return true; } catch { return false; }
+const closesAfterOpens = (b, ctx) => {
+  if (b.businessHours.end <= b.businessHours.start) {
+    ctx.addIssue({ code: 'custom', path: ['businessHours', 'end'], message: 'Closing time must be after opening time' });
+  }
 };
 
-const fields = {
-  timezone: z.string().trim().min(1, 'Choose a time zone').refine(isTimeZone, 'Unknown time zone (use a name like Europe/London)'),
-  defaultDurationMinutes: z.number({ invalid_type_error: 'Enter a number' }).int('Use whole minutes').min(5, 'At least 5 minutes').max(480, 'At most 480 minutes'),
-  bufferMinutes: z.number({ invalid_type_error: 'Enter a number' }).int('Use whole minutes').min(0, 'Cannot be negative').max(120, 'At most 120 minutes'),
-  minNoticeHours: z.number({ invalid_type_error: 'Enter a number' }).int('Use whole hours').min(0, 'Cannot be negative').max(720, 'At most 720 hours'),
-  maxAdvanceDays: z.number({ invalid_type_error: 'Enter a number' }).int('Use whole days').min(1, 'At least 1 day').max(365, 'At most 365 days'),
-  businessHoursStart: z.string().regex(HHMM, 'Use 24-hour HH:MM'),
-  businessHoursEnd: z.string().regex(HHMM, 'Use 24-hour HH:MM'),
-  allowOnlineBooking: z.boolean({ invalid_type_error: 'Must be true or false' }),
-  brandColor: z.string().regex(/^#[0-9a-fA-F]{6}$/, 'Use a hex colour like #0E3B43').transform((c) => c.toUpperCase()),
-  confirmationMessage: z.string().trim().max(500, 'Use 500 characters or fewer'),
-};
+/** The complete, valid booking-rules object. */
+export const bookingSettingsSchema = z.object({
+  ...bookingFields,
+  businessHours: z.object({ start: hhmm, end: hhmm }).strict(),
+}).strict().superRefine(closesAfterOpens);
 
-export const SETTING_KEYS = Object.keys(DEFAULTS);
+/** What PATCH /settings accepts. Strict: unknown fields are rejected, never silently ignored. */
+export const settingsPatchSchema = z.object({
+  expectedVersion: z.number().int().min(1).optional(),     // optimistic concurrency, like bookings
+  general: z.object(generalFields).partial().strict().optional(),
+  booking: z.object({
+    ...bookingFields,
+    businessHours: z.object({ start: hhmm, end: hhmm }).partial().strict(),
+  }).partial().strict().optional(),
+}).strict().refine((d) => d.general || d.booking, { message: 'Provide at least one setting to change' });
 
-/** Rules that involve more than one field. Returns { field: message } (empty = fine). */
-export function crossFieldErrors(s) {
-  const errors = {};
-  if (s.businessHoursStart >= s.businessHoursEnd) errors.businessHoursEnd = 'Closing time must be after opening time';
-  return errors;
-}
-
-/** What an admin may send: any subset of known settings, strictly (unknown keys are rejected), at least one. */
-export const patchSchema = z.object({
-  ...Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, v.optional()])),
-  expectedVersion: z.number().int().min(1).optional(),
-}).strict().refine((b) => Object.keys(b).some((k) => k !== 'expectedVersion'), { message: 'Send at least one setting to change.' });
+/** Deep merge for the one nested object (business hours). */
+export const mergeBooking = (base, patch = {}) => ({
+  ...base, ...patch, businessHours: { ...base.businessHours, ...(patch.businessHours ?? {}) },
+});
 
 /**
- * Turn whatever is stored (jsonb + timezone column) into a complete, valid settings object.
- * Any value that is missing or no longer valid falls back to its default instead of breaking the page.
+ * Stored JSON -> a complete, valid object. Missing keys get defaults; if the stored value is somehow invalid
+ * (hand-edited row, old format) we fall back to defaults instead of breaking every booking in the tenant.
  */
-export function normalize(stored = {}, timezone) {
-  const out = { ...DEFAULTS };
-  for (const key of SETTING_KEYS) {
-    const raw = key === 'timezone' ? timezone : stored?.[key];
-    const parsed = fields[key].safeParse(raw);
-    if (parsed.success) out[key] = parsed.data;
+export function resolveBooking(raw) {
+  const known = {};
+  if (raw && typeof raw === 'object') {
+    for (const k of ['defaultDurationMinutes', 'minNoticeHours', 'maxDaysAhead']) if (k in raw) known[k] = raw[k];
+    if (raw.businessHours && typeof raw.businessHours === 'object') known.businessHours = { start: raw.businessHours.start, end: raw.businessHours.end };
   }
-  if (Object.keys(crossFieldErrors(out)).length) {
-    out.businessHoursStart = DEFAULTS.businessHoursStart;
-    out.businessHoursEnd = DEFAULTS.businessHoursEnd;
-  }
-  return out;
+  const parsed = bookingSettingsSchema.safeParse(mergeBooking(DEFAULT_BOOKING, known));
+  return parsed.success ? parsed.data : { ...DEFAULT_BOOKING, businessHours: { ...DEFAULT_BOOKING.businessHours } };
 }

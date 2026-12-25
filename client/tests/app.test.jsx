@@ -5,7 +5,7 @@ import { expect, test, vi } from 'vitest';
 import App from '../src/App.jsx';
 import { AuthProvider } from '../src/lib/AuthContext.jsx';
 import { ToastProvider } from '../src/lib/toast.jsx';
-import { api, ApiError } from '../src/lib/api.js';
+import { api } from '../src/lib/api.js';
 
 const mount = (path) => render(
   <MemoryRouter initialEntries={[path]}><ToastProvider><AuthProvider><App /></AuthProvider></ToastProvider></MemoryRouter>);

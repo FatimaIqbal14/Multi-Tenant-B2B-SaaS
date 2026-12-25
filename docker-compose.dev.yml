@@ -1,0 +1,36 @@
+# Development override: hot reload, and the database and Redis reachable from your machine.
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+# Then open http://localhost:5173
+services:
+  db:
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+  redis:
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+  server:
+    image: slotwise-server-dev
+    build:
+      context: ./server
+      target: dev
+    environment:
+      NODE_ENV: development
+      CLIENT_ORIGIN: http://localhost:5173
+      LOG_RESET_LINKS: "true"
+    ports:
+      - "4000:4000"
+    volumes:
+      - ./server/src:/app/src
+      - ./server/scripts:/app/scripts
+  web:
+    build:
+      context: ./client
+      target: dev
+    environment:
+      API_PROXY_TARGET: http://server:4000
+      VITE_USE_POLLING: "true"
+    ports: !override
+      - "5173:5173"
+    volumes:
+      - ./client/src:/app/src
+      - ./client/index.html:/app/index.html

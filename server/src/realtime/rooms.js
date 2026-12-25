@@ -1,37 +1,28 @@
 import * as Y from 'yjs';
 import * as encoding from 'lib0/encoding';
+import * as decoding from 'lib0/decoding';
 import * as syncProtocol from 'y-protocols/sync';
 import * as awarenessProtocol from 'y-protocols/awareness';
 import { withTenant } from '../db/pool.js';
+import { logger } from '../ops/logger.js';
+import { BUS, closeBus, onReconnect, publish, subscribe, unsubscribe } from './bus.js';
+import { MAX_NOTES_LENGTH, loadOrSeed, lockNotes, readState, upsertState } from './notesStore.js';
 
 // Wire protocol = the standard y-websocket one (sync 0, awareness 1) plus one custom message:
 export const MSG_SYNC = 0;
 export const MSG_AWARENESS = 1;
 export const MSG_SAVED = 5;                    // server -> clients: "everything up to this state vector is in the database"
 
-export const MAX_NOTES_LENGTH = 2000;          // same limit as the REST API
 const SAVE_DEBOUNCE_MS = 800;                  // save shortly after typing pauses...
 const SAVE_MAX_WAIT_MS = 4000;                 // ...but never wait longer than this while someone keeps typing
 const IDLE_ROOM_MS = 15000;                    // a room nobody joined is dropped after this
 
-const live = new Map();                        // "tenant:booking" -> Room
+const live = new Map();                        // "tenant:booking" -> Room (registered as soon as loading starts)
 const opening = new Map();                     // rooms being loaded (so concurrent joins share one load)
 const flushing = new Map();                    // rooms being saved on the way out (a re-open waits for these)
 const keyOf = (tenantId, bookingId) => `${tenantId}:${bookingId}`;
 
 export class RoomNotFoundError extends Error {}
-
-/**
- * Seeding: a booking that already has plain-text notes (created via the REST API) gets a Yjs document
- * built from them. A FIXED client id makes seeding idempotent: if two servers (or a restart) seed the
- * same text, Yjs sees identical operations and merges them instead of doubling the text.
- */
-function seedUpdate(text) {
-  const seed = new Y.Doc();
-  seed.clientID = 1;
-  seed.getText('notes').insert(0, text);
-  return Y.encodeStateAsUpdate(seed);
-}
 
 class Room {
   constructor(tenantId, bookingId, key) {
@@ -49,16 +40,21 @@ class Room {
     this.firstDirtyAt = 0;
     this.saveChain = Promise.resolve();
     this.idleTimer = null;
+    this.attachListeners();
   }
 
-  /** Called AFTER the stored state is loaded, so loading itself does not broadcast or schedule a save. */
   attachListeners() {
-    this.doc.on('update', (update) => {
+    // `origin` says where a change came from: a socket (typed here), 'peer' (another instance), 'rest', 'db' or 'clamp'.
+    // Only changes made HERE are published and saved; the others are already someone else's job or already stored.
+    this.doc.on('update', (update, origin) => {
+      if (this.conns.has(origin) || origin === 'clamp') {
+        publish(this.key, BUS.UPDATE, update);
+        this.scheduleSave();
+      }
       const enc = encoding.createEncoder();
       encoding.writeVarUint(enc, MSG_SYNC);
       syncProtocol.writeUpdate(enc, update);
       this.broadcast(encoding.toUint8Array(enc));
-      this.scheduleSave();
     });
 
     // Server-side size cap. Deleting the excess is itself a CRDT operation, so every client converges on it.
@@ -79,11 +75,41 @@ class Room {
           if (state) state.user = origin.identity;
         }
       }
+      const changed = [...added, ...updated, ...removed];
+      const encoded = awarenessProtocol.encodeAwarenessUpdate(this.awareness, changed);
+      if (controlled || origin === 'left') publish(this.key, BUS.AWARENESS, encoded);
       const enc = encoding.createEncoder();
       encoding.writeVarUint(enc, MSG_AWARENESS);
-      encoding.writeVarUint8Array(enc, awarenessProtocol.encodeAwarenessUpdate(this.awareness, [...added, ...updated, ...removed]));
+      encoding.writeVarUint8Array(enc, encoded);
       this.broadcast(encoding.toUint8Array(enc));
     });
+  }
+
+  /** A message from the same booking's room on another instance. */
+  onPeer(type, payload) {
+    if (this.closed) return;
+    if (type === BUS.UPDATE) {
+      Y.applyUpdate(this.doc, payload, 'peer');
+    } else if (type === BUS.AWARENESS) {
+      awarenessProtocol.applyAwarenessUpdate(this.awareness, payload, 'peer');   // the sending instance already stamped identities
+    } else if (type === BUS.HELLO) {
+      // "Here is what I have": send back what the peer is missing, plus who is editing here.
+      const decoder = decoding.createDecoder(payload);
+      const wantsReply = decoding.readVarUint(decoder) === 1;
+      publish(this.key, BUS.UPDATE, Y.encodeStateAsUpdate(this.doc, decoding.readVarUint8Array(decoder)));
+      const mine = [...this.conns.values()].flatMap((ids) => [...ids]);
+      if (mine.length) publish(this.key, BUS.AWARENESS, awarenessProtocol.encodeAwarenessUpdate(this.awareness, mine));
+      if (wantsReply) this.hello(false);
+    } else if (type === BUS.DELETED) {
+      destroyDeleted(this);
+    }
+  }
+
+  hello(wantsReply) {
+    const enc = encoding.createEncoder();
+    encoding.writeVarUint(enc, wantsReply ? 1 : 0);
+    encoding.writeVarUint8Array(enc, Y.encodeStateVector(this.doc));
+    publish(this.key, BUS.HELLO, encoding.toUint8Array(enc));
   }
 
   broadcast(bytes) {
@@ -96,24 +122,27 @@ class Room {
     if (!this.firstDirtyAt) this.firstDirtyAt = now;
     clearTimeout(this.saveTimer);
     const wait = Math.max(0, Math.min(SAVE_DEBOUNCE_MS, this.firstDirtyAt + SAVE_MAX_WAIT_MS - now));
-    this.saveTimer = setTimeout(() => this.persist().catch((e) => console.error(`[notes ${this.bookingId}] save failed:`, e.message)), wait);
+    this.saveTimer = setTimeout(() => this.persist().catch((e) => logger.error({ bookingId: this.bookingId, err: e.message }, 'notes save failed')), wait);
   }
 
-  /** Write the CRDT state and the plain-text snapshot in one transaction, then tell everyone it is safe. Saves never overlap. */
+  /**
+   * Merge with what is stored, then write the CRDT state and the plain-text snapshot, all in one locked transaction.
+   * Saves never overlap: within this process through the chain, across instances through the database lock.
+   */
   persist() {
     clearTimeout(this.saveTimer);
     this.firstDirtyAt = 0;
     this.dirty = false;
     const run = async () => {
-      const state = Y.encodeStateAsUpdate(this.doc);
-      const stateVector = Y.encodeStateVector(this.doc);
-      const notes = this.text.toString();
+      let stateVector;
       try {
         await withTenant(this.tenantId, async (db) => {
-          await db.query(
-            `INSERT INTO booking_note_docs (booking_id, tenant_id, state) VALUES ($1, $2, $3)
-             ON CONFLICT (booking_id) DO UPDATE SET state = EXCLUDED.state, updated_at = now()`,
-            [this.bookingId, this.tenantId, Buffer.from(state)]);
+          await lockNotes(db, this.bookingId);
+          const stored = await readState(db, this.bookingId);
+          if (stored) Y.applyUpdate(this.doc, stored, 'db');       // REST edits and other instances' saves join the document
+          stateVector = Y.encodeStateVector(this.doc);
+          const notes = this.text.toString();
+          await upsertState(db, this.tenantId, this.bookingId, this.doc);
           await db.query('UPDATE bookings SET notes = $1 WHERE id = $2', [notes, this.bookingId]);
         });
       } catch (err) {
@@ -134,37 +163,43 @@ class Room {
 async function createRoom(tenantId, bookingId, key) {
   await flushing.get(key);                         // a previous room for this booking may still be writing
 
-  const stored = await withTenant(tenantId, async (db) => {
-    const booking = await db.query('SELECT notes FROM bookings WHERE id = $1', [bookingId]);   // RLS: other tenants' bookings don't exist here
-    if (!booking.rowCount) return null;
-    const doc = await db.query('SELECT state FROM booking_note_docs WHERE booking_id = $1', [bookingId]);
-    return { notes: booking.rows[0].notes, state: doc.rows[0]?.state ?? null };
-  });
-  if (!stored) throw new RoomNotFoundError();
-
   const room = new Room(tenantId, bookingId, key);
-  if (stored.state) {
-    Y.applyUpdate(room.doc, new Uint8Array(stored.state));
-  } else {
-    Y.applyUpdate(room.doc, seedUpdate(stored.notes.slice(0, MAX_NOTES_LENGTH)));
-    await room.persist();                          // persist the seed right away so every later room loads the SAME history
+  live.set(key, room);                             // registered BEFORE loading, so no REST or peer edit can slip past
+  try {
+    await subscribe(key, (type, payload) => room.onPeer(type, payload));
+    const state = await withTenant(tenantId, async (db) => {
+      await lockNotes(db, bookingId);
+      return loadOrSeed(db, tenantId, bookingId);
+    });
+    if (!state || room.closed) throw new RoomNotFoundError();
+    Y.applyUpdate(room.doc, state, 'db');
+  } catch (err) {
+    discard(room);
+    throw err;
   }
-  room.attachListeners();
+  room.hello(true);                                // another instance may hold newer, unsaved text
   room.idleTimer = setTimeout(() => closeRoomIfIdle(room), IDLE_ROOM_MS);
   return room;
 }
 
+/** Free a room's memory and its subscription. */
+function discard(room) {
+  room.closed = true;
+  clearTimeout(room.saveTimer);
+  clearTimeout(room.idleTimer);
+  if (live.get(room.key) === room) { live.delete(room.key); unsubscribe(room.key); }
+  room.awareness.destroy();
+  room.doc.destroy();
+}
+
 export function openRoom(tenantId, bookingId) {
   const key = keyOf(tenantId, bookingId);
+  let pending = opening.get(key);
+  if (pending) return pending;
   const existing = live.get(key);
   if (existing && !existing.closed) return Promise.resolve(existing);
-  let pending = opening.get(key);
-  if (!pending) {
-    pending = createRoom(tenantId, bookingId, key)
-      .then((room) => { live.set(key, room); return room; })
-      .finally(() => opening.delete(key));
-    opening.set(key, pending);
-  }
+  pending = createRoom(tenantId, bookingId, key).finally(() => opening.delete(key));
+  opening.set(key, pending);
   return pending;
 }
 
@@ -173,49 +208,47 @@ export function closeRoomIfIdle(room) {
   if (room.closed || room.conns.size > 0) return;
   room.closed = true;
   live.delete(room.key);
+  unsubscribe(room.key);
   clearTimeout(room.idleTimer);
-  const done = (room.dirty ? room.persist() : Promise.resolve())
-    .catch((e) => console.error(`[notes ${room.bookingId}] final save failed:`, e.message))
-    .finally(() => { room.awareness.destroy(); room.doc.destroy(); flushing.delete(room.key); });
+  const done = (room.dirty ? room.persist() : room.saveChain)
+    .catch((e) => logger.error({ bookingId: room.bookingId, err: e.message }, 'final notes save failed'))
+    .finally(() => { discard(room); flushing.delete(room.key); });
   flushing.set(room.key, done);
 }
 
-/** The booking was deleted: disconnect everyone with 4404 (the client treats 4400-4499 as "don't retry"). */
-export function dropRoom(tenantId, bookingId) {
-  const room = live.get(keyOf(tenantId, bookingId));
-  if (!room) return;
-  room.closed = true;
-  live.delete(room.key);
-  clearTimeout(room.saveTimer);
-  clearTimeout(room.idleTimer);
+function destroyDeleted(room) {
   for (const ws of room.conns.keys()) ws.close(4404, 'Booking deleted');
   room.conns.clear();
-  room.awareness.destroy();
-  room.doc.destroy();
+  discard(room);
 }
 
-/** Notes changed through the REST API: push the new text into the live document (or forget the stored one). */
-export async function replaceNotes(tenantId, bookingId, text) {
-  const room = live.get(keyOf(tenantId, bookingId));
-  if (room && !room.closed) {
-    room.doc.transact(() => {
-      room.text.delete(0, room.text.length);
-      room.text.insert(0, text);
-    }, 'rest');
-    return;
-  }
-  await withTenant(tenantId, (db) => db.query('DELETE FROM booking_note_docs WHERE booking_id = $1', [bookingId]));
+/** The booking was deleted: disconnect everyone, on every instance, with 4404 (clients don't retry 4400-4499). */
+export function dropRoom(tenantId, bookingId) {
+  const key = keyOf(tenantId, bookingId);
+  publish(key, BUS.DELETED);
+  const room = live.get(key);
+  if (room) destroyDeleted(room);
+}
+
+/** Notes were changed through REST (and are already stored): show the edit to live editors everywhere. */
+export function shareStoredEdit(tenantId, bookingId, update) {
+  const key = keyOf(tenantId, bookingId);
+  const room = live.get(key);
+  if (room && !room.closed) Y.applyUpdate(room.doc, update, 'rest');
+  publish(key, BUS.UPDATE, update);
 }
 
 export async function closeAllRooms() {
   await Promise.all([...live.values()].map(async (room) => {
-    room.closed = true;
-    live.delete(room.key);
     if (room.dirty) await room.persist().catch(() => {});
+    else await room.saveChain.catch(() => {});
     for (const ws of room.conns.keys()) ws.close(1001, 'Server restarting');
-    room.awareness.destroy();
-    room.doc.destroy();
+    discard(room);
   }));
+  await Promise.all([...flushing.values()]);
+  closeBus();
 }
+
+onReconnect(() => { for (const room of live.values()) room.hello(true); });
 
 export const stats = () => ({ rooms: live.size });

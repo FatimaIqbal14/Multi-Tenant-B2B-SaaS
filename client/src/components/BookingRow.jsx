@@ -13,13 +13,15 @@ export default function BookingRow({ booking, onOpen, showDate = false }) {
           <div className="text-xl font-semibold leading-tight">{new Date(booking.startsAt).getDate()}</div>
         </div>
       )}
+      {/* On phones the status sits under the text, so titles and times get the full width instead of being cut off. */}
       <div className="min-w-0 flex-1">
-        <p className={`truncate font-semibold ${muted ? 'text-ink/50 line-through' : ''}`}>{booking.title}</p>
-        <p className="truncate text-sm text-ink/60">
-          {fmtTimeRange(booking.startsAt, booking.endsAt)} · {booking.clientName}
+        <p className={`break-words font-semibold sm:truncate ${muted ? 'text-ink/50 line-through' : ''}`}>{booking.title}</p>
+        <p className="text-sm text-ink/60 sm:truncate">
+          <span className="whitespace-nowrap">{fmtTimeRange(booking.startsAt, booking.endsAt)}</span> · {booking.clientName}
         </p>
+        <span className="mt-1.5 inline-block sm:hidden"><StatusPill status={booking.status} /></span>
       </div>
-      <StatusPill status={booking.status} />
+      <span className="hidden sm:block"><StatusPill status={booking.status} /></span>
     </button>
   );
 }

@@ -7,8 +7,10 @@ import { useToast } from '../lib/toast.jsx';
 import { bookingFormSchema, STATUSES } from '../lib/validation.js';
 import { useForm } from '../lib/useForm.js';
 import { combine, toDateInput, toTimeInput } from '../lib/dates.js';
+import { useSettings } from '../lib/SettingsContext.jsx';
+import { addMinutes } from '../lib/settingsSchema.js';
 
-function initialValues(booking, defaults) {
+function initialValues(booking, defaults, settings) {
   if (booking) {
     const s = new Date(booking.startsAt);
     const e = new Date(booking.endsAt);
@@ -18,9 +20,12 @@ function initialValues(booking, defaults) {
       status: booking.status, notes: booking.notes,
     };
   }
+  // New booking: opens at the organization's opening time and lasts its default length (Settings page).
+  const start = settings?.booking?.businessHours?.start ?? '09:00';
+  const end = addMinutes(start, settings?.booking?.defaultDurationMinutes ?? 60);
   return {
     title: '', clientName: '', clientEmail: '',
-    date: defaults?.date ?? toDateInput(new Date()), startTime: '09:00', endTime: '10:00',
+    date: defaults?.date ?? toDateInput(new Date()), startTime: start, endTime: end,
     status: 'confirmed', notes: '',
   };
 }
@@ -32,7 +37,8 @@ const FIELD_MAP = { startsAt: 'startTime', endsAt: 'endTime' };
 export default function BookingFormModal({ booking, defaults, onClose, onSaved, onConflict }) {
   const editing = Boolean(booking);
   const toast = useToast();
-  const form = useForm(bookingFormSchema, initialValues(booking, defaults));
+  const { settings } = useSettings();
+  const form = useForm(bookingFormSchema, initialValues(booking, defaults, settings));
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState('');
   const [retryNote, setRetryNote] = useState('');

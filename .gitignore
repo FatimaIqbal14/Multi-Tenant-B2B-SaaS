@@ -4,3 +4,8 @@ dist/
 *.log
 .DS_Store
 pgdata/
+dump.rdb
+venv/
+.venv/
+test-results/
+playwright-report/

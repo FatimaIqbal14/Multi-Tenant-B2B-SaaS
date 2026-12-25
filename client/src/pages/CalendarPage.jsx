@@ -93,11 +93,17 @@ export default function CalendarPage() {
         </div>
       )}
 
+      {data && data.data.length === 0 && (
+        <p className="mt-4 rounded-lg border border-dashed border-line bg-white p-4 text-center text-sm text-ink/60">
+          No bookings in {fmtMonth(cursor)} yet. Pick a day to add the first one.
+        </p>
+      )}
+
       <section className="mt-8" aria-live="polite">
         <div className="mb-3 flex items-center justify-between gap-3">
           <h2 className="text-lg font-semibold">{fmtDate(selected, { weekday: 'long', month: 'long', day: 'numeric' })}</h2>
           <button onClick={() => openCreate({ date: toDateInput(selected) })}
-            className="rounded-lg border border-harbor-500/40 bg-white px-3.5 py-2 text-sm font-semibold text-harbor hover:bg-harbor/5">Add booking</button>
+            className="shrink-0 whitespace-nowrap rounded-lg border border-harbor-500/40 bg-white px-3.5 py-2 text-sm font-semibold text-harbor hover:bg-harbor/5">Add booking</button>
         </div>
         {dayBookings.length ? (
           <div className="space-y-3">{dayBookings.map((b) => <BookingRow key={b.id} booking={b} onOpen={openDetail} />)}</div>

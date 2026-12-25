@@ -1,50 +1,51 @@
 import { asyncRouter } from '../lib/asyncRouter.js';
+import { withTenant } from '../db/pool.js';
 import { HttpError } from '../lib/httpError.js';
 import { validate } from '../middleware/validate.js';
 import { requireAuth } from '../middleware/auth.js';
-import { cacheGet, cacheStats, cacheStatus } from '../cache/redis.js';
-import { env } from '../config/env.js';
-import { getSettings, invalidateSettings, settingsKey, updateSettings } from '../settings/service.js';
-import { patchSchema } from '../settings/schema.js';
+import { settingsPatchSchema } from '../settings/schema.js';
+import { updateSettings } from '../settings/store.js';
+import { settingsCache } from '../cache/index.js';
 
 const router = asyncRouter();
 router.use(requireAuth);
-// Responses are per-tenant and change when an admin saves: browsers and proxies must never reuse them.
-router.use((_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
 
-const only = (...roles) => (req, _res, next) =>
-  roles.includes(req.auth.role) ? next() : next(new HttpError(403, `Only an organization ${roles.join(' or ')} can do that.`));
+const adminsOnly = (req, _res, next) =>
+  ['owner', 'admin'].includes(req.auth.role) ? next() : next(new HttpError(403, 'Only an organization owner or admin can change settings.'));
 
-const CACHE_HEADER = { hit: 'HIT', miss: 'MISS', bypass: 'BYPASS', disabled: 'DISABLED', invalidated: 'INVALIDATED', 'invalidation-deferred': 'INVALIDATION-DEFERRED' };
-const send = (res, { data, meta }, status = 200) => {
-  res.setHeader('X-Cache', CACHE_HEADER[meta.cache]);        // easy to see in the browser's network tab or with curl -i
-  res.status(status).json({ ...data, meta });
-};
+// What the response header tells you: HIT (Redis), MISS (database, now cached), BYPASS (Redis down, database used), DISABLED (no Redis configured).
+const X_CACHE = { cache: 'HIT', database: 'MISS', 'database-fallback': 'BYPASS', 'database-uncached': 'DISABLED' };
 
-// Any signed-in member can read (booking screens need the defaults); only owners/admins can change.
-router.get('/', async (req, res) => send(res, await getSettings(req.auth.tenantId)));
-
-router.patch('/', only('owner', 'admin'), validate(patchSchema), async (req, res) =>
-  send(res, await updateSettings(req.auth.tenantId, req.body)));
-
-/** Live cache health for the admin page. Never fails because Redis is down: "down" is a valid answer. */
-router.get('/cache-status', only('owner', 'admin'), async (req, res) => {
-  const redis = cacheStatus();
-  const probe = redis === 'up' ? await cacheGet(settingsKey(req.auth.tenantId), { count: false }) : { ok: false };
-  res.json({
-    redis,                                              // 'up' | 'down' | 'disabled'
-    degraded: redis === 'down',                         // configured but unreachable: requests are using PostgreSQL
-    entryCached: probe.ok ? probe.value !== null : null,
-    expiresInSeconds: probe.ok ? probe.ttl : null,
-    ttlSeconds: env.SETTINGS_CACHE_TTL_SECONDS,
-    stats: cacheStats(),                                // process-wide counters; contain no tenant data
+// ---- read: any member (the booking form needs the defaults) -----------------------------------------------
+router.get('/', async (req, res) => {
+  const result = await settingsCache.get(req.auth.tenantId);
+  res.set('X-Cache', X_CACHE[result.source]).json({
+    settings: result.settings,
+    cache: { source: result.source, hit: result.source === 'cache', cachedAt: result.cachedAt, ttlSeconds: result.ttlSeconds },
   });
 });
 
-/** "Refresh from database": drop THIS tenant's cached copy (the key is derived from the session, never from the request). */
-router.post('/cache/purge', only('owner', 'admin'), async (req, res) => {
-  const purged = await invalidateSettings(req.auth.tenantId);
-  res.json({ purged, redis: cacheStatus() });
+// ---- write: owner/admin. DB first, then the cache is updated; both outcomes are reported to the UI ---------
+router.patch('/', adminsOnly, validate(settingsPatchSchema), async (req, res) => {
+  const { tenantId, userId } = req.auth;
+  const { rows: [actor] } = await withTenant(tenantId, (db) => db.query('SELECT name FROM users WHERE id = $1', [userId]));
+
+  const settings = await updateSettings(tenantId, req.body, actor?.name ?? 'Unknown');   // committed (source of truth)
+  const write = await settingsCache.afterWrite(tenantId, settings);                      // then the cache
+
+  res.set('X-Cache', write.refreshed ? 'REFRESHED' : 'INVALIDATE-QUEUED').json({
+    settings,
+    cache: { refreshed: write.refreshed, invalidationQueued: write.invalidationQueued, redis: write.redis },
+  });
+});
+
+// ---- cache inspector + manual purge (owner/admin) ---------------------------------------------------------
+router.get('/cache', adminsOnly, async (req, res) => {
+  res.json(await settingsCache.inspect(req.auth.tenantId));        // answers even when Redis is down (reports it)
+});
+
+router.delete('/cache', adminsOnly, async (req, res) => {
+  res.json(await settingsCache.invalidate(req.auth.tenantId));     // 200 either way; `purged: false` + redis: "down" if unreachable
 });
 
 export default router;

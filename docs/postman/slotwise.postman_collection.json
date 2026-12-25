@@ -2,7 +2,7 @@
   "info": {
     "name": "Slotwise API (Weeks 2-5)",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
-    "description": "Run the folders top to bottom.\n\n1. Auth / Login (Postman stores the session cookie automatically).\n2. Bookings: create -> replay (same Idempotency-Key) -> key reuse -> get -> patch -> delete.\n\nThe `idempotencyKey` variable is generated once and reused on purpose, so the replay request proves idempotency. The last request clears it.\n\nInsomnia: File > Import > this JSON file.\n\nWeek 5 - Settings & Redis cache: log in as the owner, then run the \"Settings (Week 5)\" folder top to bottom. Look at the X-Cache response header: MISS -> HIT -> (save) -> INVALIDATED -> MISS. With Redis stopped the header reads BYPASS and everything still works."
+    "description": "Run the folders top to bottom.\n\n1. Auth / Login (Postman stores the session cookie automatically).\n2. Bookings: create -> replay (same Idempotency-Key) -> key reuse -> get -> patch -> delete.\n\nThe `idempotencyKey` variable is generated once and reused on purpose, so the replay request proves idempotency. The last request clears it.\n\nInsomnia: File > Import > this JSON file."
   },
   "variable": [
     {
@@ -28,10 +28,6 @@
     {
       "key": "idempotencyKey",
       "value": ""
-    },
-    {
-      "key": "settingsVersion",
-      "value": "1"
     }
   ],
   "item": [
@@ -948,162 +944,135 @@
       ]
     },
     {
-      "name": "Settings & cache (Week 5)",
+      "name": "Settings + cache (Week 5)",
+      "description": "Log in as owner or admin first. Watch the X-Cache response header: MISS (database, now cached), HIT (Redis), BYPASS (Redis down), DISABLED (no Redis configured).",
       "item": [
         {
-          "name": "Get settings (watch X-Cache: MISS then HIT)",
+          "name": "Get settings (see X-Cache)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "description": "Run it twice: MISS then HIT.",
+            "url": {
+              "raw": "{{baseUrl}}/settings",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "settings"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 + X-Cache header', () => { pm.response.to.have.status(200); pm.expect(pm.response.headers.get('X-Cache')).to.be.oneOf(['HIT','MISS','BYPASS','DISABLED']); pm.collectionVariables.set('settingsVersion', pm.response.json().settings.version); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Update settings (optimistic concurrency)",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "description": "expectedVersion comes from the previous GET (a bare number placeholder). 409 EDIT_CONFLICT if someone saved first.",
+            "url": {
+              "raw": "{{baseUrl}}/settings",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "settings"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"expectedVersion\": {{settingsVersion}},\n  \"booking\": {\n    \"defaultDurationMinutes\": 30,\n    \"businessHours\": { \"start\": \"08:30\", \"end\": \"17:30\" }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200, cache refreshed', () => { pm.response.to.have.status(200); pm.expect(pm.response.json().cache).to.have.property('refreshed'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Update settings: invalid (422 with field errors)",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "description": "",
+            "url": {
+              "raw": "{{baseUrl}}/settings",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "settings"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"general\": { \"timezone\": \"Mars/Olympus\" },\n  \"booking\": { \"defaultDurationMinutes\": 2 }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('422', () => { pm.response.to.have.status(422); pm.expect(pm.response.json().error.fields).to.have.property('general.timezone'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Cache inspector",
           "request": {
             "method": "GET",
             "header": [],
             "description": "",
             "url": {
-              "raw": "{{baseUrl}}/settings",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "settings"
-              ]
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test('200 + cache header', () => { pm.response.to.have.status(200); pm.expect(['HIT','MISS','BYPASS','DISABLED']).to.include(pm.response.headers.get('X-Cache')); });",
-                  "pm.collectionVariables.set('settingsVersion', pm.response.json().version);"
-                ]
-              }
-            }
-          ]
-        },
-        {
-          "name": "Save settings (owner/admin, optimistic lock)",
-          "request": {
-            "method": "PATCH",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "description": "expectedVersion makes this a compare-and-swap: if someone else saved first you get 409 EDIT_CONFLICT. Remove it to save unconditionally.",
-            "url": {
-              "raw": "{{baseUrl}}/settings",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "settings"
-              ]
-            },
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"defaultDurationMinutes\": 45,\n  \"bufferMinutes\": 10,\n  \"expectedVersion\": \"{{settingsVersion}}\"\n}"
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test('saved and cache invalidated', () => { pm.response.to.have.status(200); pm.expect(['INVALIDATED','INVALIDATION-DEFERRED','DISABLED']).to.include(pm.response.headers.get('X-Cache')); });"
-                ]
-              }
-            }
-          ]
-        },
-        {
-          "name": "Save settings - STALE version (409)",
-          "request": {
-            "method": "PATCH",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "description": "",
-            "url": {
-              "raw": "{{baseUrl}}/settings",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "settings"
-              ]
-            },
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"bufferMinutes\": 5,\n  \"expectedVersion\": 1\n}"
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test('409 EDIT_CONFLICT', () => { pm.response.to.have.status(409); pm.expect(pm.response.json().error.code).to.eql('EDIT_CONFLICT'); });"
-                ]
-              }
-            }
-          ]
-        },
-        {
-          "name": "Save settings - invalid (422 with field errors)",
-          "request": {
-            "method": "PATCH",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "description": "",
-            "url": {
-              "raw": "{{baseUrl}}/settings",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "settings"
-              ]
-            },
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"brandColor\": \"red\",\n  \"bufferMinutes\": -1\n}"
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test('422 with fields', () => { pm.response.to.have.status(422); pm.expect(pm.response.json().error.fields).to.have.property('brandColor'); });"
-                ]
-              }
-            }
-          ]
-        },
-        {
-          "name": "Cache status (owner/admin)",
-          "request": {
-            "method": "GET",
-            "header": [],
-            "description": "",
-            "url": {
-              "raw": "{{baseUrl}}/settings/cache-status",
+              "raw": "{{baseUrl}}/settings/cache",
               "host": [
                 "{{baseUrl}}"
               ],
               "path": [
                 "settings",
-                "cache-status"
+                "cache"
               ]
             }
           },
@@ -1113,27 +1082,26 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('reports redis state', () => { pm.response.to.have.status(200); pm.expect(['up','down','disabled']).to.include(pm.response.json().redis); });"
+                  "pm.test('200 with redis status, even if Redis is down', () => { pm.response.to.have.status(200); pm.expect(pm.response.json().redis).to.have.property('status'); });"
                 ]
               }
             }
           ]
         },
         {
-          "name": "Refresh from database (purge this tenant's cache)",
+          "name": "Purge this tenant's cache entry",
           "request": {
-            "method": "POST",
+            "method": "DELETE",
             "header": [],
-            "description": "",
+            "description": "The next GET /settings is a MISS that refills the cache. If Redis is down: 200 with purged:false.",
             "url": {
-              "raw": "{{baseUrl}}/settings/cache/purge",
+              "raw": "{{baseUrl}}/settings/cache",
               "host": [
                 "{{baseUrl}}"
               ],
               "path": [
                 "settings",
-                "cache",
-                "purge"
+                "cache"
               ]
             }
           },

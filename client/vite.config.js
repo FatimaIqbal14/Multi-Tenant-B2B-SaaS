@@ -6,6 +6,15 @@ const target = process.env.API_PROXY_TARGET ?? 'http://localhost:4000';
 
 export default defineConfig({
   plugins: [react()],
+  build: {
+    sourcemap: false,
+    rollupOptions: {
+      output: {
+        // Libraries change rarely: in their own file they stay cached in the browser across releases.
+        manualChunks: { react: ['react', 'react-dom', 'react-router-dom'], forms: ['zod'] },
+      },
+    },
+  },
   server: {
     port: 5173,
     host: true,

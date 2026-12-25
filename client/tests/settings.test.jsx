@@ -1,223 +1,222 @@
-// Settings page UI tests. The API is mocked so we can script cache hits/misses, a Redis outage, conflicts and a dead server.
-import { render, screen, waitFor, within } from '@testing-library/react';
+// Settings page UI: save states, cache status indicators and graceful degradation. The API is mocked so every cache
+// situation (hit, miss, Redis down, inspector failing, conflict, API unreachable) can be scripted precisely.
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import App from '../src/App.jsx';
+import BookingFormModal from '../src/components/BookingFormModal.jsx';
 import { AuthProvider } from '../src/lib/AuthContext.jsx';
+import { SettingsContext } from '../src/lib/SettingsContext.jsx';
 import { ToastProvider } from '../src/lib/toast.jsx';
-import { changedSettings, settingsToForm, toSettingsPayload } from '../src/lib/validation.js';
+import { addMinutes, toForm, toPatch } from '../src/lib/settingsSchema.js';
 
-afterEach(() => { globalThis.fetch = () => Promise.reject(new TypeError('network disabled between tests')); localStorage.clear(); });
 beforeEach(() => localStorage.clear());
+afterEach(() => { globalThis.fetch = () => Promise.reject(new TypeError('network disabled between tests')); });
 
-const DEFAULTS = {
-  timezone: 'UTC', defaultDurationMinutes: 30, bufferMinutes: 0, minNoticeHours: 1, maxAdvanceDays: 90,
-  businessHoursStart: '09:00', businessHoursEnd: '17:00', allowOnlineBooking: true, brandColor: '#0E3B43', confirmationMessage: '',
-};
-const owner = { id: 'u1', name: 'Maya Okafor', email: 'owner@x.test', role: 'owner' };
-const member = { id: 'u2', name: 'Priya Nair', email: 'm@x.test', role: 'member' };
-const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
+const SETTINGS = (over = {}) => ({
+  version: 3, general: { name: 'Brightside Dental', timezone: 'America/New_York' },
+  booking: { defaultDurationMinutes: 45, minNoticeHours: 0, maxDaysAhead: 180, businessHours: { start: '08:00', end: '18:00' } },
+  updatedAt: '2026-12-10T10:00:00.000Z', updatedBy: 'Maya Okafor', ...over,
+});
+const READ = (source = 'cache') => ({ source, hit: source === 'cache', cachedAt: null, ttlSeconds: 250 });
+const STATUS = (over = {}) => ({
+  redis: { status: 'up', target: 'localhost:6379', lastError: null }, key: 'slotwise:v1:tenant:t1:settings', ttlSecondsConfigured: 300,
+  entry: { version: 3, cachedAt: '2026-12-10T10:00:00.000Z', ttlSeconds: 242 },
+  metrics: { hits: 7, misses: 2, fallbacks: 0, invalidations: 1 }, pendingInvalidations: 0, ...over,
+});
+const owner = { id: 'u1', name: 'Maya Okafor', email: 'owner@brightside.test', role: 'owner' };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** A tiny in-memory server. Tests flip `world.*` to simulate Redis going away, another admin saving, or the whole API dying. */
+/** `world` holds handlers the test can swap to simulate what the server and Redis are doing. */
 function mockApi(world) {
   const calls = [];
+  const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
   globalThis.fetch = vi.fn(async (url, opts = {}) => {
     const path = url.replace('/api', '');
     const method = opts.method ?? 'GET';
     const body = opts.body ? JSON.parse(opts.body) : undefined;
     calls.push({ path, method, body });
-    if (world.dead) throw new TypeError('Failed to fetch');
-    if (path === '/auth/me') return json({ user: world.user, tenant: { id: 't1', name: 'Brightside Dental', slug: 'brightside', plan: 'pro', timezone: 'UTC' } });
-    if (path === '/settings' && method === 'GET') {
-      const cache = world.redis === 'up' ? (world.cached ? 'hit' : 'miss') : 'bypass';
-      const meta = { source: cache === 'hit' ? 'cache' : 'database', cache, ttlSeconds: 300, ...(cache === 'hit' && { cachedAt: new Date().toISOString(), expiresInSeconds: 245 }) };
-      if (world.redis === 'up') world.cached = true;
-      return json({ settings: world.settings, version: world.version, updatedAt: new Date().toISOString(), meta });
-    }
-    if (path === '/settings' && method === 'PATCH') {
-      if (world.rejectWith) return json({ error: { code: 'VALIDATION_ERROR', message: 'Please fix the highlighted fields.', fields: world.rejectWith } }, 422);
-      if (body.expectedVersion !== world.version) return json({ error: { code: 'EDIT_CONFLICT', message: 'Someone else changed these settings while you were editing. Your changes were not saved.' } }, 409);
-      const { expectedVersion, ...changes } = body;
-      world.settings = { ...world.settings, ...changes }; world.version += 1; world.cached = false;
-      return json({ settings: world.settings, version: world.version, updatedAt: new Date().toISOString(), meta: { cache: world.redis === 'up' ? 'invalidated' : 'invalidation-deferred', ttlSeconds: 300 } });
-    }
-    if (path === '/settings/cache-status') return json({ redis: world.redis, degraded: world.redis === 'down', entryCached: world.redis === 'up' ? world.cached : null, expiresInSeconds: world.cached ? 245 : null, ttlSeconds: 300, stats: { hits: 3, misses: 1, errors: 0, fallbacks: 0 } });
-    if (path === '/settings/cache/purge') { world.cached = false; return json({ purged: true, redis: world.redis }); }
+    if (path === '/auth/me') return json({ user: world.user ?? owner, tenant: { id: 't1', name: 'Brightside Dental', slug: 'brightside-dental', plan: 'free', timezone: 'UTC', subscriptionStatus: null, cancelAtPeriodEnd: false, currentPeriodEnd: null } });
+    if (path === '/settings' && method === 'GET') return world.getSettings(json);
+    if (path === '/settings' && method === 'PATCH') return world.patch(body, json);
+    if (path === '/settings/cache' && method === 'GET') return world.cacheStatus(json);
+    if (path === '/settings/cache' && method === 'DELETE') return world.purge(json);
     if (path.startsWith('/bookings')) return json({ data: [], meta: { total: 0, page: 1, limit: 200, totalPages: 1 } });
     return json({ error: { code: 'NOT_FOUND', message: 'nope' } }, 404);
   });
   return calls;
 }
-const newWorld = (over = {}) => ({ user: owner, redis: 'up', cached: false, version: 4, settings: { ...DEFAULTS }, ...over });
+const healthy = (over = {}) => ({
+  getSettings: (json) => json({ settings: SETTINGS(), cache: READ('cache') }),
+  cacheStatus: (json) => json(STATUS()),
+  patch: (body, json) => json({ settings: SETTINGS({ version: body.expectedVersion + 1, updatedBy: 'Maya Okafor' }), cache: { refreshed: true, invalidationQueued: false, redis: 'up' } }),
+  purge: (json) => json({ purged: true, redis: 'up', queued: false }),
+  ...over,
+});
 const mount = (path = '/app/settings') => render(
   <MemoryRouter initialEntries={[path]}><ToastProvider><AuthProvider><App /></AuthProvider></ToastProvider></MemoryRouter>);
-const save = () => screen.getByRole('button', { name: /save changes/i });
+const indicator = () => within(screen.getByTestId('save-indicator'));
+const field = (label) => screen.getByLabelText(label);
+const change = (label, value) => fireEvent.change(field(label), { target: { value } });
 
-test('loads settings and shows where they came from and whether the cache is healthy', async () => {
-  const world = newWorld({ cached: true });
-  mockApi(world); mount();
+test('shows the settings, where they came from (cache HIT), the Redis connection and the cached entry', async () => {
+  mockApi(healthy());
+  mount();
   expect(await screen.findByRole('heading', { name: 'Settings' })).toBeTruthy();
-  expect((await screen.findByTestId('source-badge')).textContent).toMatch(/Loaded from cache · refreshes in 4m 05s/);
-  await waitFor(() => expect(screen.getByTestId('cache-status').textContent).toBe('Cache online'));
-  expect(screen.getByLabelText('Default duration').value).toBe('30');
-  expect(screen.getByTestId('save-state').textContent).toMatch(/All changes saved/);
-  expect(save().disabled).toBe(true);
+  await waitFor(() => expect(field('Organization name').value).toBe('Brightside Dental'));
+  expect(field('Default booking length (minutes)').value).toBe('45');
+  expect(field('Opens').value).toBe('08:00');
+  expect(field('Time zone').value).toBe('America/New_York');
+
+  await waitFor(() => expect(screen.getByTestId('cache-source').textContent).toMatch(/Served from cache/));
+  expect(await screen.findByText('Redis connected')).toBeTruthy();
+  await waitFor(() => expect(screen.getByTestId('cache-entry').textContent).toMatch(/v3 · expires in 4:\d\d/));
+  const metrics = screen.getByTestId('cache-metrics').textContent;
+  expect(metrics).toContain('Hits'); expect(metrics).toContain('7');
+  expect(indicator().getByText('All changes saved')).toBeTruthy();
+  expect(screen.queryByTestId('degraded-banner')).toBeNull();
 });
 
-test('save states: unsaved -> invalid -> saving -> saved + cache refreshed; only changed fields are sent, with the version', async () => {
+test('save states: Unsaved changes -> Saving… -> Saved (cache refreshed); the request carries the version and every field', async () => {
   const user = userEvent.setup();
-  const world = newWorld();
-  const calls = mockApi(world); mount();
-  const duration = await screen.findByLabelText('Default duration');
+  const calls = mockApi(healthy({
+    patch: async (body, json) => { await sleep(250); return json({ settings: SETTINGS({ version: 4, booking: { ...SETTINGS().booking, defaultDurationMinutes: 30 } }), cache: { refreshed: true, invalidationQueued: false, redis: 'up' } }); },
+  }));
+  mount();
+  await waitFor(() => expect(field('Default booking length (minutes)').value).toBe('45'));
+  expect(screen.queryByRole('button', { name: 'Save changes' })).toBeNull();            // nothing to save yet
 
-  await user.clear(duration); await user.type(duration, '45');
-  expect(screen.getByTestId('save-state').textContent).toBe('Unsaved changes');
-  expect(save().disabled).toBe(false);
+  change('Default booking length (minutes)', '30');
+  await waitFor(() => expect(indicator().getByText('Unsaved changes')).toBeTruthy());
+  await user.click(screen.getByRole('button', { name: 'Save changes' }));
 
-  await user.clear(duration); await user.type(duration, '2');                 // below the 5-minute minimum
-  await user.tab();
-  expect(await screen.findByText('At least 5 minutes')).toBeTruthy();
-  expect(screen.getByTestId('save-state').textContent).toMatch(/Fix the highlighted fields/);
+  await waitFor(() => expect(indicator().getByText('Saving…')).toBeTruthy());
+  await waitFor(() => expect(indicator().getByText('Saved')).toBeTruthy());
+  expect(indicator().getByText('Database updated and cache refreshed')).toBeTruthy();
+  expect(screen.getByTestId('cache-write').textContent).toMatch(/refreshed the cache straight away/);
+  expect(screen.queryByRole('button', { name: 'Save changes' })).toBeNull();            // clean again
+  expect(field('Default booking length (minutes)').value).toBe('30');
 
-  await user.clear(duration); await user.type(duration, '45');
-  await user.click(save());
-  await waitFor(() => expect(screen.getByTestId('save-state').textContent).toMatch(/Saved at .* · Cache refreshed/));
-  const patch = calls.find((c) => c.method === 'PATCH');
-  expect(patch.body).toEqual({ defaultDurationMinutes: 45, expectedVersion: 4 });     // partial + optimistic lock
-  expect(save().disabled).toBe(true);                                                 // clean again
-  await waitFor(() => expect(screen.getByTestId('entry-state').textContent).toBe('Not cached right now'));   // the save cleared the entry
-  expect(world.settings.defaultDurationMinutes).toBe(45);
+  const sent = calls.find((c) => c.method === 'PATCH').body;
+  expect(sent).toEqual(toPatch({ name: 'Brightside Dental', timezone: 'America/New_York', defaultDurationMinutes: 30, minNoticeHours: 0, maxDaysAhead: 180, hoursStart: '08:00', hoursEnd: '18:00' }, 3));
+  expect(sent.expectedVersion).toBe(3);
 });
 
-test('server-side field errors (422) are shown on the fields and the edits are kept', async () => {
+test('client-side validation: bad values are explained and nothing is sent', async () => {
   const user = userEvent.setup();
-  const world = newWorld({ rejectWith: { timezone: 'Unknown time zone (use a name like Europe/London)' } });
-  mockApi(world); mount();
-  await user.type(await screen.findByLabelText('Booking confirmation message'), 'See you soon');
-  await user.click(save());
-  expect(await screen.findByText(/Unknown time zone/)).toBeTruthy();
-  expect(screen.getByTestId('save-state').textContent).toMatch(/Some values were rejected/);
-  expect(screen.getByLabelText('Booking confirmation message').value).toBe('See you soon');
+  const calls = mockApi(healthy());
+  mount();
+  await waitFor(() => expect(field('Opens').value).toBe('08:00'));
+  change('Closes', '07:00');
+  change('Default booking length (minutes)', '2');
+  change('Minimum notice (hours)', 'abc');
+  await user.click(await screen.findByRole('button', { name: 'Save changes' }));
+  expect(await screen.findByText('Closing time must be after opening time')).toBeTruthy();
+  expect(screen.getByText('At least 5')).toBeTruthy();
+  expect(screen.getByText('Enter a whole number')).toBeTruthy();
+  expect(calls.some((c) => c.method === 'PATCH')).toBe(false);
 });
 
-test('edit conflict: their version is loaded, YOUR edits stay in the form, and saving again works', async () => {
+test('REDIS DOWN: an amber banner explains it, the page stays fully usable, and a save reports the cache is offline', async () => {
   const user = userEvent.setup();
-  const world = newWorld();
-  const calls = mockApi(world); mount();
-  const buffer = await screen.findByLabelText('Buffer between bookings');
-  await user.clear(buffer); await user.type(buffer, '15');
+  mockApi(healthy({
+    getSettings: (json) => json({ settings: SETTINGS(), cache: READ('database-fallback') }),
+    cacheStatus: (json) => json(STATUS({ redis: { status: 'down', target: 'localhost:6379', lastError: 'ECONNREFUSED' }, entry: null, pendingInvalidations: 1 })),
+    patch: (body, json) => json({ settings: SETTINGS({ version: 4 }), cache: { refreshed: false, invalidationQueued: true, redis: 'down' } }),
+  }));
+  mount();
+  expect(await screen.findByTestId('degraded-banner')).toBeTruthy();
+  expect(screen.getByTestId('degraded-banner').textContent).toMatch(/everything still works/);
+  expect(await screen.findByText('Redis unreachable')).toBeTruthy();
+  expect(screen.getByTestId('cache-source').textContent).toMatch(/Cache offline: read from database/);
+  expect(await screen.findByText(/1 cache entry waiting to be cleared/)).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Reload from database' }).disabled).toBe(true);   // nothing to clear while it's down
 
-  world.settings = { ...world.settings, maxAdvanceDays: 30 }; world.version = 5;    // another admin saves first
-  await user.click(save());
-
-  expect(await screen.findByText('Someone else saved first')).toBeTruthy();
-  expect(screen.getByTestId('save-state').textContent).toMatch(/someone else changed/i);
-  expect(screen.getByLabelText('Buffer between bookings').value).toBe('15');       // my edit survived
-  expect(screen.getByLabelText('Book up to').value).toBe('30');                    // ...on top of THEIR change
-  await waitFor(() => expect(screen.getByText('5', { selector: 'dd' })).toBeTruthy());   // the panel now shows version 5
-  await user.click(save());
-  await waitFor(() => expect(screen.getByTestId('save-state').textContent).toMatch(/Saved at/));
-  expect(calls.filter((c) => c.method === 'PATCH').map((c) => c.body.expectedVersion)).toEqual([4, 5]);
-  expect(world.settings).toMatchObject({ bufferMinutes: 15, maxAdvanceDays: 30 });  // both admins' changes are kept
+  await waitFor(() => expect(field('Organization name').value).toBe('Brightside Dental'));   // still fully usable
+  change('Organization name', 'Brightside Dental Group');
+  await user.click(await screen.findByRole('button', { name: 'Save changes' }));
+  await waitFor(() => expect(indicator().getByText('Saved')).toBeTruthy());
+  expect(indicator().getByText(/cache is offline and will catch up/)).toBeTruthy();
+  expect(screen.getByTestId('cache-write').textContent).toMatch(/old cached copy will be removed the moment Redis is back/);
 });
 
-test('Redis down: the page says so, labels the data as database-backed, and saving still works', async () => {
+test('if the cache inspector itself fails, the page still works and says "Status unavailable"', async () => {
+  mockApi(healthy({ cacheStatus: (json) => json({ error: { code: 'INTERNAL_ERROR', message: 'boom' } }, 500) }));
+  mount();
+  expect(await screen.findByText('Status unavailable', {}, { timeout: 8000 })).toBeTruthy();
+  expect(field('Organization name').value).toBe('Brightside Dental');
+  expect(screen.getByTestId('cache-source').textContent).toMatch(/Served from cache/);
+}, 15000);
+
+test('someone else saved first (409): the form says it is out of date and offers the latest settings without losing the page', async () => {
   const user = userEvent.setup();
-  const world = newWorld({ redis: 'down' });
-  mockApi(world); mount();
-  expect(await screen.findByText(/cache is offline, so settings are loading straight from the database/i)).toBeTruthy();
-  expect(screen.getByTestId('source-badge').textContent).toMatch(/Loaded from database · cache unavailable/);
-  await waitFor(() => expect(screen.getByTestId('cache-status').textContent).toBe('Cache offline · using database'));
-  expect(screen.getByRole('button', { name: /refresh from database/i }).disabled).toBe(true);
+  let latest = SETTINGS();
+  mockApi(healthy({
+    getSettings: (json) => json({ settings: latest, cache: READ('cache') }),
+    patch: (_b, json) => { latest = SETTINGS({ version: 4, general: { name: 'Renamed By Priya', timezone: 'America/New_York' }, updatedBy: 'Priya Nair' }); return json({ error: { code: 'EDIT_CONFLICT', message: 'Someone else changed these settings while you were editing. Your changes were not saved.', requestId: 'r1' } }, 409); },
+  }));
+  mount();
+  await waitFor(() => expect(field('Organization name').value).toBe('Brightside Dental'));
+  change('Default booking length (minutes)', '20');
+  await user.click(await screen.findByRole('button', { name: 'Save changes' }));
 
-  const buffer = screen.getByLabelText('Buffer between bookings');
-  await user.clear(buffer); await user.type(buffer, '10');
-  await user.click(save());
-  await waitFor(() => expect(screen.getByTestId('save-state').textContent).toMatch(/Saved at .* · Cache will catch up when it is back/));
-  expect(world.settings.bufferMinutes).toBe(10);
+  await waitFor(() => expect(indicator().getByText('Out of date')).toBeTruthy());
+  expect(screen.getByText(/Someone else changed these settings/)).toBeTruthy();
+  await user.click(screen.getByRole('button', { name: 'Load the latest settings' }));
+  await waitFor(() => expect(field('Organization name').value).toBe('Renamed By Priya'));
+  expect(indicator().getByText('All changes saved')).toBeTruthy();
 });
 
-test('Redis comes back: the offline notice disappears by itself on the next status check', async () => {
-  vi.useFakeTimers({ shouldAdvanceTime: true });
-  try {
-    const world = newWorld({ redis: 'down' });
-    mockApi(world); mount();
-    expect(await screen.findByText(/cache is offline/i)).toBeTruthy();
-    world.redis = 'up';
-    await vi.advanceTimersByTimeAsync(10500);                                  // status poll every 10 s
-    await waitFor(() => expect(screen.getByTestId('cache-status').textContent).toBe('Cache online'));
-  } finally { vi.useRealTimers(); }
+test('API unreachable: the last saved copy from this device is used and clearly flagged', async () => {
+  localStorage.setItem('slotwise:settings:t1', JSON.stringify({ settings: SETTINGS({ general: { name: 'Last Known Co', timezone: 'UTC' } }), savedAt: 1 }));
+  mockApi(healthy({
+    getSettings: () => { throw new TypeError('network'); },
+    cacheStatus: () => { throw new TypeError('network'); },
+  }));
+  mount();
+  expect(await screen.findByTestId('stale-banner')).toBeTruthy();
+  expect(screen.getByTestId('stale-banner').textContent).toMatch(/Showing your last saved copy/);
+  expect(field('Organization name').value).toBe('Last Known Co');
 });
 
-test('API unreachable: falls back to this browser’s last copy, pauses editing, and recovers on Retry', async () => {
+test('"Reload from database" clears the cache entry; the next read comes from the database and refills it', async () => {
   const user = userEvent.setup();
-  const world = newWorld({ settings: { ...DEFAULTS, bufferMinutes: 20 }, version: 7 });
-  mockApi(world);
-  const first = mount();
-  expect((await screen.findByLabelText('Buffer between bookings')).value).toBe('20');   // this visit stores a snapshot
+  let purged = false;
+  const calls = mockApi(healthy({
+    getSettings: (json) => json({ settings: SETTINGS(), cache: READ(purged ? 'database' : 'cache') }),
+    purge: (json) => { purged = true; return json({ purged: true, redis: 'up', queued: false }); },
+  }));
+  mount();
+  await waitFor(() => expect(screen.getByTestId('cache-source').textContent).toMatch(/Served from cache/));
+  await user.click(await screen.findByRole('button', { name: 'Reload from database' }));
+  await waitFor(() => expect(screen.getByTestId('cache-source').textContent).toMatch(/Read from database, now cached/));
+  expect(await screen.findByText('Cache cleared')).toBeTruthy();
+  expect(calls.some((c) => c.method === 'DELETE' && c.path === '/settings/cache')).toBe(true);
+});
+
+test('members cannot see or open Settings', async () => {
+  mockApi(healthy({ user: { ...owner, role: 'member' } }));
+  mount('/app/settings');                                                                   // typed URL: redirected to the calendar
+  await screen.findAllByRole('button', { name: /new booking/i });
+  expect(screen.queryByRole('heading', { name: 'Settings' })).toBeNull();
+  expect(screen.queryByRole('link', { name: /^settings$/i })).toBeNull();
+});
+
+test('the new-booking form takes its defaults from the organization settings', async () => {
+  const wrap = (settings) => render(
+    <ToastProvider><SettingsContext.Provider value={{ settings }}><BookingFormModal onClose={() => {}} onSaved={() => {}} /></SettingsContext.Provider></ToastProvider>);
+  const first = wrap(SETTINGS({ booking: { ...SETTINGS().booking, defaultDurationMinutes: 45, businessHours: { start: '08:00', end: '18:00' } } }));
+  expect(screen.getByLabelText('Starts').value).toBe('08:00');
+  expect(screen.getByLabelText('Ends').value).toBe('08:45');
   first.unmount();
-
-  world.dead = true;                                                            // the server goes away
-  mockApi(world);
-  world.user = owner; globalThis.fetch.mockImplementation(async (url) => {
-    if (url === '/api/auth/me') return json({ user: owner, tenant: { id: 't1', name: 'Brightside Dental', slug: 'brightside', plan: 'pro', timezone: 'UTC' } });
-    throw new TypeError('Failed to fetch');
-  });
-  mount();
-  expect(await screen.findByText(/showing the last copy saved in this browser/i)).toBeTruthy();
-  expect(screen.getByLabelText('Buffer between bookings').value).toBe('20');
-  expect(screen.getByLabelText('Buffer between bookings').disabled).toBe(true);
-  expect(screen.getByTestId('source-badge').textContent).toMatch(/Offline copy from this browser/);
-  expect(save().disabled).toBe(true);
-
-  world.dead = false; mockApi(world);                                           // the server returns
-  await user.click(screen.getByRole('button', { name: /try again now/i }));
-  await waitFor(() => expect(screen.getByLabelText('Buffer between bookings').disabled).toBe(false));
-  expect(screen.queryByText(/showing the last copy/i)).toBeNull();
+  wrap(SETTINGS({ booking: { ...SETTINGS().booking, defaultDurationMinutes: 30, businessHours: { start: '08:30', end: '17:30' } } }));
+  expect(screen.getByLabelText('Starts').value).toBe('08:30');
+  expect(screen.getByLabelText('Ends').value).toBe('09:00');
 });
 
-test('API unreachable and nothing stored: a clear error with a working Try again button', async () => {
-  const user = userEvent.setup();
-  const world = newWorld({ dead: false });
-  mockApi(world);
-  const original = globalThis.fetch;
-  let fail = true;
-  globalThis.fetch = vi.fn(async (url, opts) => {
-    if (fail && url.startsWith('/api/settings') && !url.includes('cache')) throw new TypeError('Failed to fetch');
-    return original(url, opts);
-  });
-  mount();
-  expect(await screen.findByText(/you appear to be offline/i)).toBeTruthy();
-  fail = false;
-  await user.click(screen.getByRole('button', { name: /try again/i }));
-  expect(await screen.findByLabelText('Default duration')).toBeTruthy();
-});
-
-test('"Refresh from database" clears this tenant’s cached copy and reloads', async () => {
-  const user = userEvent.setup();
-  const world = newWorld({ cached: true });
-  const calls = mockApi(world); mount();
-  await waitFor(() => expect(screen.getByTestId('entry-state').textContent).toMatch(/^Cached/));
-  await user.click(screen.getByRole('button', { name: /refresh from database/i }));
-  await waitFor(() => expect(calls.some((c) => c.path === '/settings/cache/purge' && c.method === 'POST')).toBe(true));
-  expect(await screen.findByText('Reloaded from the database')).toBeTruthy();
-});
-
-test('members have no Settings page or menu entry (the API enforces it as well)', async () => {
-  const world = newWorld({ user: member });
-  mockApi(world); mount('/app/settings');
-  await waitFor(() => expect(screen.queryByRole('heading', { name: 'Settings' })).toBeNull());
-  await waitFor(() => expect(screen.getAllByRole('link', { name: /calendar/i }).length).toBeGreaterThan(0));
-  expect(screen.queryAllByRole('link', { name: /settings/i })).toHaveLength(0);
-});
-
-test('form helpers: strings become typed values, and only differences are sent', () => {
-  const form = settingsToForm({ ...DEFAULTS, bufferMinutes: 5 });
-  expect(form.bufferMinutes).toBe('5');
-  expect(toSettingsPayload({ ...form, bufferMinutes: '' })).toBeNull();
-  expect(toSettingsPayload({ ...form, businessHoursStart: '18:00' })).toBeNull();           // closes before it opens
-  expect(toSettingsPayload({ ...form, brandColor: '#abcdef' }).brandColor).toBe('#ABCDEF');
-  const payload = toSettingsPayload({ ...form, bufferMinutes: '12' });
-  expect(changedSettings(payload, { ...DEFAULTS, bufferMinutes: 5 })).toEqual({ bufferMinutes: 12 });
+test('helpers: form <-> settings mapping and time arithmetic', () => {
+  expect(addMinutes('08:00', 45)).toBe('08:45');
+  expect(addMinutes('23:30', 120)).toBe('23:59');                                           // never spills past midnight
+  expect(toForm(SETTINGS())).toMatchObject({ name: 'Brightside Dental', defaultDurationMinutes: '45', hoursStart: '08:00', hoursEnd: '18:00' });
 });

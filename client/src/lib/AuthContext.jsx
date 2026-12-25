@@ -8,9 +8,18 @@ export function AuthProvider({ children }) {
   const [session, setSession] = useState(null);   // { user, tenant } | null
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    api.me().then(setSession).catch(() => setSession(null)).finally(() => setLoading(false));
+  const [bootError, setBootError] = useState(null);
+
+  // "Not signed in" (401) and "the server is broken" are different things: only the first belongs on the login page.
+  const boot = useCallback(() => {
+    setLoading(true);
+    setBootError(null);
+    return api.me()
+      .then(setSession)
+      .catch((error) => { setSession(null); if (error.status === 0 || error.status >= 500) setBootError(error); })
+      .finally(() => setLoading(false));
   }, []);
+  useEffect(() => { boot(); }, [boot]);
 
   // api.js fires this on any 401 outside /auth (e.g. the session cookie expired mid-use).
   useEffect(() => {
@@ -23,6 +32,6 @@ export function AuthProvider({ children }) {
   const refresh = useCallback(() => api.me().then(setSession).catch(() => {}), []);
 
   const signOut = useCallback(async () => { await api.logout(); setSession(null); }, []);
-  const value = useMemo(() => ({ session, setSession, loading, signOut, refresh }), [session, loading, signOut, refresh]);
+  const value = useMemo(() => ({ session, setSession, loading, bootError, retry: boot, signOut, refresh }), [session, loading, bootError, boot, signOut, refresh]);
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

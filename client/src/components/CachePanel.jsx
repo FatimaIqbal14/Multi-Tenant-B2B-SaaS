@@ -1,91 +1,96 @@
-import { useCallback, useEffect, useState } from 'react';
 import { Pill } from './BillingBits.jsx';
-import { api } from '../lib/api.js';
+import { useCacheStatus, useCountdown } from '../lib/useCacheStatus.js';
 
-const ago = (iso) => {
-  if (!iso) return null;
-  const s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
-  return s < 60 ? `${s}s ago` : `${Math.round(s / 60)} min ago`;
+const SOURCE = {
+  cache: { tone: 'good', label: 'Served from cache', hint: 'HIT: answered by Redis, no database query' },
+  database: { tone: 'good', label: 'Read from database, now cached', hint: 'MISS: loaded from PostgreSQL and stored in Redis' },
+  'database-fallback': { tone: 'warn', label: 'Cache offline: read from database', hint: 'BYPASS: Redis is unreachable, so PostgreSQL answered' },
+  'database-uncached': { tone: 'muted', label: 'Caching not enabled', hint: 'No REDIS_URL configured on the server' },
 };
-const left = (s) => (s == null ? '' : s >= 90 ? `${Math.round(s / 60)} min` : `${s} s`);
+const REDIS = {
+  up: { tone: 'good', label: 'Redis connected' },
+  down: { tone: 'warn', label: 'Redis unreachable' },
+  disabled: { tone: 'muted', label: 'Redis not configured' },
+};
+const DOT = { good: 'bg-harbor-500', warn: 'bg-signal', muted: 'bg-ink/30' };
 
-/**
- * Admin-facing cache status: is Redis up, how fast, is THIS organization's entry cached and for how long,
- * and a button that rebuilds the entry from the database. Polls while visible; if the status call itself fails
- * it says so instead of breaking the page.
- */
-export default function CachePanel({ refreshKey, onRefresh, disabled }) {
-  const [status, setStatus] = useState(null);
-  const [failed, setFailed] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState('');
+const mmss = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 
-  const load = useCallback(async () => {
-    try { setStatus(await api.getCacheStatus({ maxAttempts: 1 })); setFailed(false); }
-    catch { setFailed(true); }
-  }, []);
-
-  useEffect(() => { load(); }, [load, refreshKey]);
-  useEffect(() => {
-    const tick = () => { if (document.visibilityState === 'visible') load(); };
-    const id = setInterval(tick, 10000);
-    return () => clearInterval(id);
-  }, [load]);
-
-  async function refresh() {
-    setBusy(true); setNote('');
-    try {
-      const res = await onRefresh();
-      setNote(res.invalidated ? 'Cache entry cleared and rebuilt from the database.' : 'Redis is down, so there was nothing to clear. Settings were read from the database.');
-      await load();
-    } catch { setNote('Couldn’t refresh just now. Please try again.'); } finally { setBusy(false); }
-  }
-
-  const redis = status?.redis;
-  const tone = !redis ? 'muted' : redis.state === 'up' ? 'good' : redis.state === 'down' ? 'warn' : 'muted';
-  const label = !redis ? '…' : { up: 'Redis connected', down: 'Redis unavailable', disabled: 'Cache not configured' }[redis.state];
-  const stats = status?.stats;
+/** What the cache is doing right now, in plain language. It must keep working even when the cache itself is down. */
+export default function CachePanel({ lastRead, lastWrite, refreshKey, onPurge, purging }) {
+  const { status, unavailable, fetchedAt } = useCacheStatus(refreshKey);
+  const entry = status?.entry ?? null;
+  const left = useCountdown(entry?.ttlSeconds ?? null, fetchedAt);
+  const redisState = status ? REDIS[status.redis.status] : null;
+  const source = lastRead ? SOURCE[lastRead.source] : null;
+  const canPurge = status?.redis.status === 'up';
+  const m = status?.metrics;
 
   return (
-    <section data-testid="cache-panel" aria-labelledby="cache-heading" className="rounded-xl border border-line bg-white p-5 sm:p-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h2 id="cache-heading" className="text-lg font-semibold">Cache status</h2>
-          <p className="mt-0.5 text-sm text-ink/60">Settings are cached so every page load is fast. Saving always updates the cache immediately.</p>
-        </div>
-        <Pill tone={tone}>{label}</Pill>
+    <aside aria-labelledby="cache-heading" className="rounded-xl border border-line bg-white p-5">
+      <div className="flex items-start justify-between gap-3">
+        <h2 id="cache-heading" className="text-lg font-semibold">Cache</h2>
+        {redisState && <Pill tone={redisState.tone}>{redisState.label}</Pill>}
+        {!status && unavailable && <Pill tone="muted">Status unavailable</Pill>}
       </div>
 
-      {failed && !status && <p role="status" className="mt-4 rounded-lg bg-mist p-3 text-sm text-ink/70">Cache status isn’t available right now. Your settings still work.</p>}
-
-      {status && (
-        <>
-          {redis.state !== 'up' && (
-            <p role="status" className="mt-4 rounded-lg border border-signal/50 bg-signal/15 p-3 text-sm">
-              {redis.state === 'down'
-                ? <><strong>Running without the cache.</strong> Redis can’t be reached, so settings load from and save to the database directly. Nothing is lost, and the cache resumes by itself when Redis returns.</>
-                : <><strong>No cache configured.</strong> Everything works; settings are read straight from the database.</>}
-            </p>
-          )}
-          <dl className="mt-4 grid grid-cols-2 gap-x-4 gap-y-3 text-sm sm:grid-cols-4">
-            <div><dt className="text-ink/60">Your entry</dt><dd className="font-semibold">{status.tenant.cached ? `Cached · ${left(status.tenant.ttlSeconds)} left` : 'Not cached'}</dd></div>
-            <div><dt className="text-ink/60">Response time</dt><dd className="font-semibold">{redis.latencyMs != null ? `${redis.latencyMs} ms` : '—'}</dd></div>
-            <div><dt className="text-ink/60">Hit rate</dt><dd className="font-semibold">{stats.hitRate != null ? `${stats.hitRate}%` : '—'}</dd></div>
-            <div><dt className="text-ink/60">Cached</dt><dd className="font-semibold">{status.tenant.cachedAt ? ago(status.tenant.cachedAt) : '—'}</dd></div>
-          </dl>
-          <p className="mt-3 text-xs text-ink/50">
-            {stats.hits} hits · {stats.misses} misses · {stats.bypasses} served from the database · {stats.invalidations} invalidations (since the server started)
-          </p>
-        </>
+      {source && (
+        <div data-testid="cache-source" className="mt-4 flex items-start gap-2.5">
+          <span className={`mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full ${DOT[source.tone]}`} aria-hidden="true" />
+          <div>
+            <p className="text-sm font-semibold">{source.label}</p>
+            <p className="text-xs text-ink/60">{source.hint}</p>
+          </div>
+        </div>
       )}
 
-      <div className="mt-4 flex flex-wrap items-center gap-3">
-        <button type="button" onClick={refresh} disabled={busy || disabled}
-          className="rounded-lg border border-line bg-white px-4 py-2.5 text-sm font-semibold hover:bg-mist disabled:cursor-not-allowed disabled:opacity-60">
-          {busy ? 'Refreshing…' : 'Refresh from database'}
-        </button>
-        {note && <p role="status" className="text-sm text-ink/70">{note}</p>}
-      </div>
-    </section>
+      {lastWrite && (
+        <p data-testid="cache-write" className="mt-3 rounded-lg bg-mist p-2.5 text-xs text-ink/70">
+          {lastWrite.refreshed
+            ? 'Your last save refreshed the cache straight away.'
+            : lastWrite.invalidationQueued
+              ? 'Your last save went to the database. The old cached copy will be removed the moment Redis is back.'
+              : 'Your last save went to the database.'}
+        </p>
+      )}
+
+      <dl className="mt-4 space-y-2 text-sm">
+        <div className="flex justify-between gap-3">
+          <dt className="text-ink/60">Cached entry</dt>
+          <dd data-testid="cache-entry" className="font-medium">
+            {entry ? `v${entry.version}${left != null ? ` · expires in ${mmss(left)}` : ''}` : status ? 'None (next read fills it)' : '…'}
+          </dd>
+        </div>
+        {status && (
+          <div className="flex justify-between gap-3">
+            <dt className="text-ink/60">Time to live</dt>
+            <dd className="font-medium">{mmss(status.ttlSecondsConfigured)} (±10%)</dd>
+          </div>
+        )}
+      </dl>
+
+      {m && (
+        <dl data-testid="cache-metrics" className="mt-4 grid grid-cols-4 gap-2 text-center">
+          {[['Hits', m.hits], ['Misses', m.misses], ['Bypassed', m.fallbacks], ['Cleared', m.invalidations]].map(([label, value]) => (
+            <div key={label} className="rounded-lg bg-mist px-1 py-2">
+              <dd className="text-lg font-semibold leading-none">{value}</dd>
+              <dt className="mt-1 text-[11px] text-ink/60">{label}</dt>
+            </div>
+          ))}
+        </dl>
+      )}
+      {status?.pendingInvalidations > 0 && (
+        <p role="status" className="mt-3 text-xs text-[#7A5200]">{status.pendingInvalidations} cache entr{status.pendingInvalidations === 1 ? 'y' : 'ies'} waiting to be cleared when Redis returns.</p>
+      )}
+
+      <button type="button" onClick={onPurge} disabled={!canPurge || purging}
+        className="mt-4 w-full rounded-lg border border-line bg-white px-4 py-2.5 text-sm font-semibold hover:bg-mist disabled:cursor-not-allowed disabled:opacity-50">
+        {purging ? 'Clearing…' : 'Reload from database'}
+      </button>
+      <p className="mt-3 text-xs leading-relaxed text-ink/50">
+        Settings are read from Redis when it is available (fast). A save writes to the database first, then refreshes the cache. If Redis goes down, the app simply reads the database.
+        <span className="block pt-1">Counters are for this API process since it started.</span>
+      </p>
+    </aside>
   );
 }

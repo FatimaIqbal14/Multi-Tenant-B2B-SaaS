@@ -8,6 +8,7 @@ const reset = process.argv.includes('--reset');
 const orgs = [
   {
     name: 'Brightside Dental', slug: 'brightside-dental', plan: 'pro', timezone: 'America/New_York',
+    settings: { booking: { defaultDurationMinutes: 45, minNoticeHours: 0, maxDaysAhead: 180, businessHours: { start: '08:00', end: '18:00' } } },
     users: [
       ['Maya Okafor', 'owner@brightside.test', 'owner'],
       ['Luis Ortega', 'admin@brightside.test', 'admin'],
@@ -23,6 +24,7 @@ const orgs = [
   },
   {
     name: 'Northwind Physio', slug: 'northwind-physio', plan: 'enterprise', timezone: 'Europe/London',
+    settings: { booking: { defaultDurationMinutes: 30, businessHours: { start: '08:30', end: '17:30' } } },
     users: [
       ['Tom Ashworth', 'owner@northwind.test', 'owner'],
       ['Chloe Barnes', 'admin@northwind.test', 'admin'],
@@ -67,8 +69,8 @@ async function main() {
     await client.query('BEGIN');
     for (const org of orgs) {
       const t = await client.query(
-        'INSERT INTO tenants (name, slug, timezone) VALUES ($1,$2,$3) RETURNING id',   // plan defaults to 'free'; it only changes through Stripe
-        [org.name, org.slug, org.timezone]);
+        'INSERT INTO tenants (name, slug, timezone, settings) VALUES ($1,$2,$3,$4) RETURNING id',   // plan defaults to 'free'; it only changes through Stripe
+        [org.name, org.slug, org.timezone, org.settings ?? {}]);
       const tenantId = t.rows[0].id;
 
       const roleIds = {};

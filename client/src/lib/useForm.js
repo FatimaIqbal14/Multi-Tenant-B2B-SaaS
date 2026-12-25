@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 
 /**
  * Tiny form hook around a Zod schema.
@@ -21,6 +21,8 @@ export function useForm(schema, initial) {
     setValues((v) => ({ ...v, [name]: value }));
     setServerErrors((e) => ({ ...e, [name]: undefined }));
   };
+  /** Replace all values (e.g. after a successful save) and forget touched/server errors. */
+  const reset = useCallback((next) => { setValues(next); setTouched({}); setServerErrors({}); }, []);
   const touch = (name) => setTouched((t) => ({ ...t, [name]: true }));
   const error = (name) => serverErrors[name] || (touched[name] ? clientErrors[name] : '') || '';
 
@@ -39,5 +41,5 @@ export function useForm(schema, initial) {
     if (result.success) await fn(result.data, values);
   };
 
-  return { values, setField, bind, handleSubmit, setServerErrors, isValid: result.success };
+  return { values, setField, bind, handleSubmit, setServerErrors, reset, isValid: result.success };
 }

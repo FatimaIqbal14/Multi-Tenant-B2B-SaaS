@@ -1,3 +1,5 @@
+import { env } from '../config/env.js';
+import { createLimiter } from '../ops/rateLimit.js';
 import { asyncRouter } from '../lib/asyncRouter.js';
 import { withTenant } from '../db/pool.js';
 import { HttpError } from '../lib/httpError.js';
@@ -5,18 +7,27 @@ import { validate } from '../middleware/validate.js';
 import { requireAuth } from '../middleware/auth.js';
 import { createBookingSchema, updateBookingSchema, listQuerySchema, checkTimes } from '../lib/bookingSchemas.js';
 import { runIdempotent, readIdempotencyKey } from '../lib/idempotency.js';
-import { dropRoom, replaceNotes } from '../realtime/rooms.js';
+import { dropRoom, shareStoredEdit } from '../realtime/rooms.js';
+import { applyRestNotes, lockNotes } from '../realtime/notesStore.js';
+import { settingsCache } from '../cache/index.js';
+import { checkBookingWindow } from '../settings/rules.js';
 
 const router = asyncRouter();
 router.use(requireAuth);
 
+const createBookingLimiter = createLimiter({
+  name: 'booking-create', windowMs: 60_000, limit: env.BOOKING_RATE_LIMIT,
+  key: (req) => `${req.auth.tenantId}:${req.auth.userId}`,
+  message: 'You are creating bookings too quickly. Please wait a minute and try again.',
+});
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const COLUMN = {
   title: 'title', clientName: 'client_name', clientEmail: 'client_email',
-  startsAt: 'starts_at', endsAt: 'ends_at', status: 'status', notes: 'notes',
+  startsAt: 'starts_at', endsAt: 'ends_at', status: 'status',            // notes are not here: see realtime/notesStore.js
 };
 const SELECT = `
-  SELECT b.id, b.title, b.client_name, b.client_email, b.starts_at, b.ends_at, b.status, b.notes, b.version,
+  SELECT b.id, b.title, b.client_name, b.client_email, b.starts_at, b.ends_at, b.status, b.status_changed_at, b.notes, b.version,
          b.created_at, b.updated_at, b.created_by, u.name AS created_by_name
     FROM bookings b
     JOIN users u ON u.id = b.created_by AND u.tenant_id = b.tenant_id`;
@@ -29,6 +40,7 @@ const toBooking = (r) => ({
   startsAt: r.starts_at.toISOString(),
   endsAt: r.ends_at.toISOString(),
   status: r.status,
+  statusChangedAt: r.status_changed_at.toISOString(),
   notes: r.notes,
   version: r.version,
   createdAt: r.created_at.toISOString(),
@@ -84,15 +96,20 @@ router.get('/', validate(listQuerySchema, 'query'), async (req, res) => {
 });
 
 // ---------------------------------------------------------------- create
-router.post('/', validate(createBookingSchema), async (req, res) => {
+router.post('/', createBookingLimiter, validate(createBookingSchema), async (req, res) => {
   const key = readIdempotencyKey(req);
   const { tenantId, userId } = req.auth;
   const b = req.body;
+
+  // The tenant's booking rules come from the cache (Redis, falling back to PostgreSQL): this is the hot path caching is for.
+  const { settings: tenantSettings } = await settingsCache.get(tenantId);
 
   const result = await runIdempotent({
     tenantId, userId, key,
     request: { method: 'POST', path: '/bookings', body: b },
     handler: async (db) => {
+      const windowIssue = checkBookingWindow(tenantSettings, b.startsAt);      // inside the handler: an idempotent replay is not re-judged
+      if (windowIssue) throw new HttpError(422, 'Please fix the highlighted fields.', { startsAt: windowIssue });
       const { rows } = await db.query(
         `INSERT INTO bookings (tenant_id, created_by, title, client_name, client_email, starts_at, ends_at, status, notes)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
@@ -121,7 +138,15 @@ router.patch('/:id', requireUuid, validate(updateBookingSchema), async (req, res
   const { expectedVersion, ...changes } = req.body;
   const { tenantId } = req.auth;
 
+  if (changes.startsAt) {                                          // rescheduling follows the same booking-window rules
+    const { settings: tenantSettings } = await settingsCache.get(tenantId);
+    const windowIssue = checkBookingWindow(tenantSettings, changes.startsAt);
+    if (windowIssue) throw new HttpError(422, 'Please fix the highlighted fields.', { startsAt: windowIssue });
+  }
+
+  let notesUpdate = null;
   const booking = await withTenant(tenantId, async (db) => {
+    if ('notes' in changes) await lockNotes(db, req.params.id);      // before the row lock (see lockNotes)
     const { rows: [current] } = await db.query('SELECT * FROM bookings WHERE id = $1 FOR UPDATE', [req.params.id]);
     if (!current) throw new HttpError(404, 'Booking not found.');
     assertCanModify(req.auth, current);
@@ -136,15 +161,17 @@ router.patch('/:id', requireUuid, validate(updateBookingSchema), async (req, res
     const sets = ['version = version + 1'];
     const params = [];
     for (const [field, value] of Object.entries(changes)) {      // keys are limited to the strict schema
+      if (field === 'notes') continue;
       params.push(value);
       sets.push(`${COLUMN[field]} = $${params.length}`);
     }
     params.push(req.params.id);
     await db.query(`UPDATE bookings SET ${sets.join(', ')} WHERE id = $${params.length}`, params);
+    if ('notes' in changes) notesUpdate = await applyRestNotes(db, tenantId, req.params.id, changes.notes);
     return fetchOne(db, req.params.id);
   });
 
-  if ('notes' in changes) await replaceNotes(tenantId, req.params.id, changes.notes);   // keep the live CRDT document in sync
+  if (notesUpdate) shareStoredEdit(tenantId, req.params.id, notesUpdate);   // only after COMMIT
   res.json(booking);
 });
 

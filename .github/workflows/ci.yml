@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: Lint, tests and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: slotwise
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+
+    env:
+      NODE_ENV: test
+      CLIENT_ORIGIN: http://localhost:5173
+      DATABASE_ADMIN_URL: postgresql://postgres:postgres@localhost:5432/slotwise
+      DATABASE_URL: postgresql://app_user:ci_app_password@localhost:5432/slotwise
+      APP_DB_PASSWORD: ci_app_password
+      JWT_SECRET: ci-only-secret-not-used-anywhere-else-0123456789
+      REDIS_URL: redis://localhost:6379
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: |
+            server/package-lock.json
+            client/package-lock.json
+      - name: Install redis-server (some tests start and kill their own)
+        run: sudo apt-get update && sudo apt-get install -y redis-server
+
+      - name: Server install, lint, migrate, seed
+        working-directory: server
+        run: npm ci && npm run lint && npm run setup
+      - name: Start API in the background
+        working-directory: server
+        run: |
+          node src/index.js > api.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://localhost:4000/api/ready && break; sleep 1; done
+      - name: Server tests (isolation, API, billing, real-time, cache, cluster, migration)
+        working-directory: server
+        run: npm test
+
+      - name: Client install, lint, test, build
+        working-directory: client
+        run: npm ci && npm run lint && npm test && NODE_ENV=production npm run build
+
+      - name: Show API log on failure
+        if: failure()
+        run: tail -n 200 server/api.log
+
+  compose:
+    name: Docker Compose stack and browser tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Start the whole stack
+        run: cp .env.example .env && docker compose up --build --detach --wait
+      - name: Smoke test
+        run: curl -sf http://localhost:8080/api/ready
+      - name: Browser tests
+        working-directory: e2e
+        run: npm ci && npm run install-browser && E2E_BASE_URL=http://localhost:8080 npm test
+      - name: Browser tests with two API containers
+        working-directory: e2e
+        run: |
+          docker compose -f ../docker-compose.yml up --detach --wait --scale server=2
+          sleep 12
+          E2E_BASE_URL=http://localhost:8080 npm test -- flows
+      - name: Show container logs on failure
+        if: failure()
+        run: docker compose logs --tail 200

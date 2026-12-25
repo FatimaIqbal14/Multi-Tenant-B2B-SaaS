@@ -16,7 +16,7 @@ export default function Register() {
   const [formError, setFormError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const submit = form.handleSubmit(async ({ confirmPassword, ...data }) => {
+  const submit = form.handleSubmit(async ({ confirmPassword: _confirm, ...data }) => {
     setBusy(true); setFormError('');
     try {
       const s = await api.register(data);

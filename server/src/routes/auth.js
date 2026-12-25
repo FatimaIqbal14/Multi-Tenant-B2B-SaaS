@@ -1,8 +1,9 @@
+import { logger } from '../ops/logger.js';
 import crypto from 'node:crypto';
 import { asyncRouter } from '../lib/asyncRouter.js';
 import bcrypt from 'bcryptjs';
-import rateLimit from 'express-rate-limit';
-import { pool, withTenant, resolveTenant } from '../db/pool.js';
+import { createLimiter } from '../ops/rateLimit.js';
+import { withTenant, resolveTenant } from '../db/pool.js';
 import { env } from '../config/env.js';
 import { HttpError } from '../lib/httpError.js';
 import { validate } from '../middleware/validate.js';
@@ -12,9 +13,9 @@ import {
 } from '../lib/schemas.js';
 
 const router = asyncRouter();
-const limiter = rateLimit({
-  windowMs: 15 * 60 * 1000, limit: 60, standardHeaders: true, legacyHeaders: false,
-  handler: (_req, _res, next) => next(new HttpError(429, 'Too many attempts. Please wait a few minutes and try again.')),
+const limiter = createLimiter({
+  name: 'auth', windowMs: 15 * 60 * 1000, limit: env.AUTH_RATE_LIMIT,
+  message: 'Too many attempts. Please wait a few minutes and try again.',
 });
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const DUMMY_HASH = bcrypt.hashSync('not-a-real-password', 10); // equalises timing when user is unknown
@@ -148,7 +149,9 @@ router.post('/forgot-password', limiter, validate(forgotSchema), async (req, res
         `INSERT INTO password_reset_tokens (tenant_id, user_id, token_hash, expires_at)
          VALUES ($1,$2,$3, now() + interval '1 hour')`, [tenant.id, u.rows[0].id, sha256(token)]);
       // Week 1: no email provider yet, so we print the link. Later weeks can plug in SMTP.
-      console.log(`\n🔑 Password reset link for ${email}:\n   ${env.CLIENT_ORIGIN}/reset-password?org=${slug}&token=${token}\n`);
+      // The link IS a credential, so it reaches the log only where LOG_RESET_LINKS allows it (development by default).
+      if (env.LOG_RESET_LINKS) logger.info(`Password reset link for ${email}: ${env.CLIENT_ORIGIN}/reset-password?org=${slug}&token=${token}`);
+      else logger.warn({ userId: u.rows[0].id }, 'password reset requested but no email provider is configured (set LOG_RESET_LINKS=true to print links)');
     });
   }
   // Same response whether or not the account exists (prevents account enumeration).
